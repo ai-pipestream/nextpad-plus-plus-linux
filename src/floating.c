@@ -7,6 +7,7 @@
  * of that window reparents back.
  */
 #include "floating.h"
+#include "panelstate.h"   /* GAP-184 — pop-out re-homes the dock side */
 #include "gtk_compat.h"
 #include "panel_frame.h"
 #include <string.h>
@@ -137,6 +138,22 @@ static void on_popin_clicked(GtkButton *b, gpointer ud) {
  * window's fate (explicit destroy vs. letting GTK's close-request
  * default run). */
 static void dockback_reparent(FloatingEntry *e) {
+    /* GAP-102 mirror — floating_popout already clears the MAIN window's
+     * focus before unparenting the frame; the dock-back direction was
+     * missing the same guard. Reparenting a subtree that still contains
+     * the FLOAT window's focus widget (a clicked row, the filter entry…)
+     * plants a stale focus-child in the destination paneds, and every
+     * later focus recomputation — e.g. the WM handing focus back to the
+     * main window when the float dies — logs one
+     * "Error finding last focus widget of GtkPaned…" per side-host
+     * paned. Drop the float's focus first; the main window takes focus
+     * right after anyway. */
+    if (GTK_IS_WINDOW(e->float_window)) {
+        GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(e->float_window));
+        if (focus && (focus == e->widget ||
+                      gtk_widget_is_ancestor(focus, e->widget)))
+            gtk_window_set_focus(GTK_WINDOW(e->float_window), NULL);
+    }
     g_object_ref(e->widget);
     gtk_container_remove(GTK_CONTAINER(e->float_window), e->widget);
     /* GAP-101 — restore the frame's own title bar for docked life. */
@@ -223,10 +240,23 @@ void floating_popout(const char *name) {
      * visibility (collapses when the detached panel was the last one). */
     if (s_dock_hook) s_dock_hook(NULL);
 
+    /* GAP-184 (macOS 8b22e9d rule) — a panel popped out of the LEFT or
+     * BOTTOM host is silently re-homed to the RIGHT host: dock-back
+     * targets the registration slot (the right stack), so flipping the
+     * remembered side here keeps the pref, the chrome and the next
+     * launch consistent with where the panel will actually land. */
+    if (panelstate_side(name) != NPP_DOCK_RIGHT) {
+        panelstate_note_side_v(name, NPP_DOCK_RIGHT);
+        panel_frame_set_dock_side(e->widget, NPP_DOCK_RIGHT);
+    }
+
     GtkWidget *win = gtk_window_new();
-    char title[128];
-    g_snprintf(title, sizeof(title), "%s — Nextpad++ Panel", e->name);
-    gtk_window_set_title(GTK_WINDOW(win), title);
+    /* Just the user-facing panel title from the frame's bar ("Folder as
+     * Workspace", "MCP Server") — NOT the internal registry key
+     * ("workspace", "plugin-panel-5"), and no "— Nextpad++ Panel"
+     * suffix (user request 2026-08-13). */
+    const char *disp = panel_frame_get_title(e->widget);
+    gtk_window_set_title(GTK_WINDOW(win), disp ? disp : e->name);
     gtk_window_set_default_size(GTK_WINDOW(win), e->float_w, e->float_h);
     g_signal_connect(win, "close-request",
                      G_CALLBACK(on_float_window_delete), e);
@@ -236,13 +266,27 @@ void floating_popout(const char *name) {
      * levels, so pin = transient-for-main; unpin = free-floating. */
     {
         GtkWidget *hb  = gtk_header_bar_new();
+        /* Left-aligned title (user request 2026-08-13): the header
+         * bar's CENTER slot stays centered no matter what (its internal
+         * GtkCenterBox only cedes position under width pressure), so
+         * the name is START-packed instead and the center slot gets an
+         * empty widget to suppress the default centered title. */
+        GtkWidget *tl = gtk_label_new(disp ? disp : e->name);
+        gtk_label_set_ellipsize(GTK_LABEL(tl), PANGO_ELLIPSIZE_END);
+        gtk_widget_add_css_class(tl, "title");
+        gtk_header_bar_pack_start(GTK_HEADER_BAR(hb), tl);
+        gtk_header_bar_set_title_widget(GTK_HEADER_BAR(hb),
+            gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
         /* GAP-101 — macOS float chrome: [pin][pop-in] at the trailing
          * edge (FloatingPanelWindow accessory). pack_end order: first
          * packed lands rightmost, so pop-in goes in first. */
         GtkWidget *popin = gtk_button_new();
+        /* GAP-123 chrome restyle — dock-back = arrow.down.forward.square
+         * (macOS 2ccf0d9 uses the same symbol family in the float
+         * titlebar; the pop_in PNG is retired). */
         gtk_button_set_child(GTK_BUTTON(popin),
-            panel_frame_icon_image("panels/toolbar/pop_in", 16,
-                                   FALSE, "go-down"));
+            panel_frame_sfsymbol_image("arrow.down.forward.square", 16,
+                                       "go-down"));
         gtk_button_set_has_frame(GTK_BUTTON(popin), FALSE);
         gtk_widget_set_tooltip_text(popin, "Dock back");
         g_signal_connect(popin, "clicked",

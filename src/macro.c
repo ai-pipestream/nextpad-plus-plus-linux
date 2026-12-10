@@ -213,13 +213,16 @@ void macro_on_record(unsigned int msg, uptr_t wp, sptr_t lp)
 /* ── Menu-command recording (GAP-20) ─────────────────────────────────
  * Scintilla is told to stop emitting SCN_MACRORECORD while the menu
  * command runs (otherwise e.g. UPPERCASE would record raw SCI_REPLACESEL
- * text dumps); afterwards a single type-2 step is recorded. If the user
- * had a mouse-made selection when they clicked the menu, a synthetic
- * select-all step is injected first (mouse selections are invisible to
- * Scintilla's recorder) — same heuristic as the macOS port. */
+ * text dumps); afterwards a single type-2 step is recorded.
+ *
+ * NOTE (2026-08-13): the macOS port injects a synthetic select-all here
+ * when a mouse selection existed at record time. That heuristic was
+ * DROPPED on Linux (user report): it made every replay act on the WHOLE
+ * FILE, killing the standard Windows-N++ workflow of recording a
+ * transform once and applying it to whatever is selected at PLAYBACK
+ * time. Windows records only the type-2 command; we now match that. */
 
 static GtkWidget *s_wrap_sci = NULL;
-static gboolean   s_wrap_had_selection = FALSE;
 
 gboolean macro_menu_wrap_begin(void)
 {
@@ -227,32 +230,14 @@ gboolean macro_menu_wrap_begin(void)
     NppDoc *doc = editor_current_doc();
     if (!doc) return FALSE;
     s_wrap_sci = doc->sci;
-    sptr_t a = sci_msg(s_wrap_sci, SCI_GETSELECTIONSTART, 0, 0);
-    sptr_t b = sci_msg(s_wrap_sci, SCI_GETSELECTIONEND,   0, 0);
-    s_wrap_had_selection = (a != b);
     sci_msg(s_wrap_sci, SCI_STOPRECORD, 0, 0);
     return TRUE;
-}
-
-static gboolean step_is_select_all(const MacroStep *st)
-{
-    if (!st || st->type != MT_MENU_COMMAND) return FALSE;
-    if (st->wp == 42007) return TRUE;                       /* IDM */
-    return g_strcmp0(st->sparam, "selectAll:") == 0 ||
-           g_strcmp0(st->sparam, "select-all") == 0;
 }
 
 void macro_menu_wrap_end(const char *linux_action, int plugin_cmd_id)
 {
     if (!s_wrap_sci || !s_current) return;
     sci_msg(s_wrap_sci, SCI_STARTRECORD, 0, 0);
-
-    if (s_wrap_had_selection) {
-        const MacroStep *last = s_current->len
-            ? &g_array_index(s_current, MacroStep, s_current->len - 1) : NULL;
-        if (!step_is_select_all(last))
-            steps_append(s_current, MT_MENU_COMMAND, 0, 42007, 0, NULL);
-    }
 
     if (plugin_cmd_id > 0) {
         /* macOS/Windows-interoperable plugin form: cmdID in wParam. */
@@ -266,7 +251,6 @@ void macro_menu_wrap_end(const char *linux_action, int plugin_cmd_id)
                      m ? NULL : linux_action);
     }
     s_wrap_sci = NULL;
-    s_wrap_had_selection = FALSE;
 }
 
 gboolean macro_is_recording(void) { return s_recording; }
@@ -687,28 +671,36 @@ static gssize find_outside_comments(const char *xml, const char *token)
     return -1;
 }
 
-char *macro_xml_splice_macros(const char *xml, const char *section)
+/* GAP-145 — generalised for any top-level section (Macros,
+ * UserDefinedCommands, …): run.c splices the Run-command store with the
+ * same comment-aware machinery. */
+char *npp_xml_splice_section(const char *xml, const char *tag,
+                             const char *section)
 {
+    char open_tok[64], close_tok[64];
+    g_snprintf(open_tok,  sizeof open_tok,  "<%s",   tag);
+    g_snprintf(close_tok, sizeof close_tok, "</%s>", tag);
+
     if (!xml || !*xml) {
         return g_strdup_printf(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n"
             "<NotepadPlus>\n%s</NotepadPlus>\n", section);
     }
 
-    gssize open = find_outside_comments(xml, "<Macros");
+    gssize open = find_outside_comments(xml, open_tok);
     if (open >= 0) {
-        /* Span end: self-closing "<Macros ... />" or "</Macros>". */
+        /* Span end: self-closing "<Tag ... />" or "</Tag>". */
         const char *tag_end = strchr(xml + open, '>');
         if (!tag_end) return g_strdup(xml);           /* malformed — keep */
         gssize end;
         if (tag_end > xml + open && tag_end[-1] == '/') {
             end = (tag_end + 1) - xml;
         } else {
-            gssize close = find_outside_comments(xml + open, "</Macros>");
+            gssize close = find_outside_comments(xml + open, close_tok);
             if (close < 0) return g_strdup(xml);      /* malformed — keep */
-            end = open + close + (gssize)strlen("</Macros>");
+            end = open + close + (gssize)strlen(close_tok);
         }
-        /* Consume indentation before <Macros and one trailing newline so
+        /* Consume indentation before the tag and one trailing newline so
          * the spliced section (which carries its own) doesn't stack up. */
         gssize start = open;
         while (start > 0 && (xml[start-1] == ' ' || xml[start-1] == '\t'))
@@ -722,7 +714,7 @@ char *macro_xml_splice_macros(const char *xml, const char *section)
         return g_string_free(out, FALSE);
     }
 
-    /* No <Macros> section — insert before </NotepadPlus>. */
+    /* No such section — insert before </NotepadPlus>. */
     gssize root_close = find_outside_comments(xml, "</NotepadPlus>");
     if (root_close < 0) {
         return g_strdup_printf(
@@ -734,6 +726,11 @@ char *macro_xml_splice_macros(const char *xml, const char *section)
     g_string_append(out, section);
     g_string_append(out, xml + root_close);
     return g_string_free(out, FALSE);
+}
+
+char *macro_xml_splice_macros(const char *xml, const char *section)
+{
+    return npp_xml_splice_section(xml, "Macros", section);
 }
 
 /* ── Load / save / legacy migration ─────────────────────────────────── */

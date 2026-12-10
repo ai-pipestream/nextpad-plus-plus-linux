@@ -124,13 +124,135 @@ static int docked_visible(GtkWidget **out, int cap)
 
 void panelstate_note_width(int width)
 {
+    panelstate_note_width_host(width, NULL);
+}
+
+/* GAP-123 — with two side hosts, a divider drag must save the width only
+ * to the panels docked in THAT host (macOS: "per-panel width dict saves
+ * whichever pane was dragged"). host == NULL means no filtering. */
+void panelstate_note_width_host(int width, GtkWidget *host)
+{
     if (s_suspended || s_frozen || width < 150) return;
     GtkWidget *vis[MAX_PANELS];
     int n = docked_visible(vis, MAX_PANELS);
+    if (host) {
+        int m = 0;
+        for (int i = 0; i < n; i++)
+            if (gtk_widget_is_ancestor(vis[i], host)) vis[m++] = vis[i];
+        n = m;
+    }
     if (n > 0) widths_update(vis, n, width);
     /* No prefs_save here: notify::position fires continuously during a
      * drag. The string is flushed by the next open/close/pop event or
      * the quit freeze — both call prefs_save. */
+}
+
+/* ── GAP-123 — per-panel dock side ("name=left …"; absent = right, so
+ * the default layout is unchanged — the macOS PanelDockSides rule). ── */
+
+NppDockSide panelstate_side(const char *name)
+{
+    if (!name || !*name) return NPP_DOCK_RIGHT;
+    gchar **tok = g_strsplit(g_prefs.panel_dock_sides, " ", -1);
+    NppDockSide side = NPP_DOCK_RIGHT;
+    gsize len = strlen(name);
+    for (int i = 0; tok[i]; i++) {
+        if (strncmp(tok[i], name, len) != 0 || tok[i][len] != '=') continue;
+        if      (strcmp(tok[i] + len + 1, "left") == 0)   side = NPP_DOCK_LEFT;
+        else if (strcmp(tok[i] + len + 1, "bottom") == 0) side = NPP_DOCK_BOTTOM;
+        break;
+    }
+    g_strfreev(tok);
+    return side;
+}
+
+void panelstate_note_side_v(const char *name, NppDockSide side)
+{
+    if (!name || !*name || s_frozen) return;
+    gchar **tok = g_strsplit(g_prefs.panel_dock_sides, " ", -1);
+    GString *out = g_string_new(NULL);
+    gsize len = strlen(name);
+    for (int i = 0; tok[i]; i++) {
+        if (!*tok[i]) continue;
+        if (strncmp(tok[i], name, len) == 0 && tok[i][len] == '=') continue;
+        if (out->len) g_string_append_c(out, ' ');
+        g_string_append(out, tok[i]);
+    }
+    g_strfreev(tok);
+    if (side != NPP_DOCK_RIGHT) {   /* right = absent-default, never stored */
+        if (out->len) g_string_append_c(out, ' ');
+        g_string_append_printf(out, "%s=%s", name,
+                               side == NPP_DOCK_LEFT ? "left" : "bottom");
+    }
+    g_strlcpy(g_prefs.panel_dock_sides, out->str,
+              sizeof(g_prefs.panel_dock_sides));
+    g_string_free(out, TRUE);
+    prefs_save();
+}
+
+gboolean panelstate_side_left(const char *name)
+{
+    return panelstate_side(name) == NPP_DOCK_LEFT;
+}
+
+void panelstate_note_side(const char *name, gboolean left)
+{
+    panelstate_note_side_v(name, left ? NPP_DOCK_LEFT : NPP_DOCK_RIGHT);
+}
+
+/* ── GAP-184 — PanelDockHeights ("name=h …"), the bottom strip's twin of
+ * SidePanelWidths: every panel docked in the strip records a dragged
+ * height; a panel's own entry is what re-opens the strip when IT docks
+ * in (macOS kPrefPanelDockHeights). ── */
+
+static int height_for_name(const char *name)
+{
+    const char *s = g_prefs.panel_dock_heights;
+    size_t nl = strlen(name);
+    while (*s) {
+        while (*s == ' ') s++;
+        if (!strncmp(s, name, nl) && s[nl] == '=') {
+            int h = atoi(s + nl + 1);
+            if (h >= 120) return h;
+        }
+        while (*s && *s != ' ') s++;
+    }
+    return 0;
+}
+
+int panelstate_saved_height(GtkWidget *frame)
+{
+    PanelEntry *e = frame ? entry_for_frame(frame) : NULL;
+    return e ? height_for_name(e->name) : 0;
+}
+
+void panelstate_note_height_host(int height, GtkWidget *host)
+{
+    if (s_suspended || s_frozen || height < 120) return;
+    GtkWidget *vis[MAX_PANELS];
+    int n = docked_visible(vis, MAX_PANELS);
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (host && gtk_widget_is_ancestor(vis[i], host)) vis[m++] = vis[i];
+    n = m;
+    if (n <= 0) return;
+    char buf[sizeof g_prefs.panel_dock_heights];
+    size_t off = 0;
+    buf[0] = '\0';
+    for (int i = 0; i < s_n; i++) {
+        gboolean upd = FALSE;
+        for (int k = 0; k < n; k++)
+            if (vis[k] == s_panels[i].frame) upd = TRUE;
+        int h = upd ? height : height_for_name(s_panels[i].name);
+        if (h < 120) continue;
+        off += (size_t)g_snprintf(buf + off, sizeof buf - off, "%s%s=%d",
+                                  off ? " " : "", s_panels[i].name, h);
+        if (off >= sizeof buf - 1) break;
+    }
+    g_strlcpy(g_prefs.panel_dock_heights, buf,
+              sizeof g_prefs.panel_dock_heights);
+    /* Flushed by the next open/close/pop event or the quit freeze, like
+     * the widths (notify::position fires continuously during a drag). */
 }
 
 /* ── FloatingPanels ("name=WxH:pinned|free …") ──────────────────────── */
@@ -260,7 +382,10 @@ void panelstate_restore(void)
     if (g_prefs.panel_keep_state) {
         GApplication *app = g_application_get_default();
         char *copy = g_strdup(g_prefs.open_side_panels);
-        for (char *tok = strtok(copy, " "); tok; tok = strtok(NULL, " ")) {
+        gchar **btoks = g_strsplit(copy, " ", -1);   /* not strtok — see
+                                                      * panelstate_restore_plugins */
+        for (int t = 0; btoks[t]; t++) {
+            char *tok = btoks[t];
             gboolean popped = FALSE;
             char *colon = strchr(tok, ':');
             if (colon) {
@@ -281,6 +406,7 @@ void panelstate_restore(void)
             if (popped && !floating_is_floating(e->name))
                 floating_popout(e->name);
         }
+        g_strfreev(btoks);
         g_free(copy);
         s_suspended = FALSE;
         save_open_state();   /* normalize the stored shape once */
@@ -299,25 +425,34 @@ void panelstate_freeze(void)
 {
     if (s_frozen) return;
     /* Backstop width capture: the pane may have been resized without a
-     * drag ever being noted (e.g. programmatic layout drift). */
+     * drag ever being noted (e.g. programmatic layout drift).
+     * GAP-123 — resolved PER FRAME now that two hosts exist: walk up to
+     * the ancestor carrying the "npp-hpaned" key (the host box; works
+     * from inside the GAP-99 paned chain too, which the old
+     * parent-of-parent probe missed), read that host's own paned, and
+     * apply the side-correct width formula — the left host is the
+     * paned's START child so its width IS the position; the right
+     * host's is paned.width − position. One width per frame: panels on
+     * different sides genuinely have different widths. */
     GtkWidget *vis[MAX_PANELS];
     int n = docked_visible(vis, MAX_PANELS);
-    if (n > 0) {
-        GtkWidget *host  = gtk_widget_get_parent(vis[0]);
-        GtkWidget *paned = host ? gtk_widget_get_parent(host) : NULL;
-        if (host && gtk_widget_get_visible(host) && GTK_IS_PANED(paned)) {
-            /* Same width convention as the save/restore pair
-             * (paned.width - position) — mixing in the host ALLOCATION
-             * here would differ by the handle width and shrink the pane
-             * a few px on every quit/relaunch cycle. */
-            GtkAllocation a;
-            gtk_widget_get_allocation(paned, &a);
-            int pos = gtk_paned_get_position(GTK_PANED(paned));
-            int w   = a.width - pos;
-            /* pos <= 1 means the divider was never positioned (unmapped
-             * layout) — a "width" of the whole window is not user intent. */
-            if (pos > 1 && w >= 150) widths_update(vis, n, w);
-        }
+    for (int i = 0; i < n; i++) {
+        GtkWidget *host = gtk_widget_get_parent(vis[i]);
+        while (host && !g_object_get_data(G_OBJECT(host), "npp-hpaned"))
+            host = gtk_widget_get_parent(host);
+        if (!host || !gtk_widget_get_visible(host)) continue;
+        GtkWidget *paned = g_object_get_data(G_OBJECT(host), "npp-hpaned");
+        if (!GTK_IS_PANED(paned)) continue;
+        gboolean left =
+            g_object_get_data(G_OBJECT(host), "npp-dock-left") != NULL;
+        GtkAllocation a;
+        gtk_widget_get_allocation(paned, &a);
+        int pos = gtk_paned_get_position(GTK_PANED(paned));
+        int w   = left ? pos : a.width - pos;
+        /* A degenerate position (never laid out / collapsed) is not
+         * user intent: require a real pane on BOTH sides of the
+         * divider. */
+        if (w >= 150 && a.width - w >= 150) widths_update(&vis[i], 1, w);
     }
     floating_capture_geometry();   /* live float windows → entry w/h */
     floats_capture_to_prefs();
@@ -343,7 +478,13 @@ void panelstate_restore_plugins(void)
     if (!s_plugin_tokens_pending) return;
     char *copy = s_plugin_tokens_pending;   /* consume: live mode next */
     s_plugin_tokens_pending = NULL;
-    for (char *tok = strtok(copy, " "); tok; tok = strtok(NULL, " ")) {
+    /* NOT strtok: restoring a panel builds its frame lazily, and
+     * panel_frame_new parses the zoom prefs with strtok (GAP-162) —
+     * a global-state iterator here silently dropped every token after
+     * the first. */
+    gchar **toks = g_strsplit(copy ? copy : "", " ", -1);
+    for (int t = 0; toks[t]; t++) {
+        char *tok = toks[t];
         if (strncmp(tok, "plugin=", 7) != 0) continue;
         /* plugin=<esc-module>,<cmdIndex>,<esc-cmdName>,<esc-title>,
          *        <popped01>,<W>x<H>,<pin01> */
@@ -365,6 +506,7 @@ void panelstate_restore_plugins(void)
         }
         g_strfreev(f);
     }
+    g_strfreev(toks);
     g_free(copy);
     save_open_state();   /* normalize: live plugin state from here on */
 }

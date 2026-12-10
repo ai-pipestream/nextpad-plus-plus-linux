@@ -33,16 +33,40 @@ STAGE=$(mktemp -d /tmp/npp-pkg-XXXXXX)
 trap 'rm -rf "$STAGE"' EXIT
 
 echo "── Building Nextpad++ $VER ($ARCH, -j$JOBS)"
+XMLPREFIX=$(tools/build-libxml2-static.sh)   # static libxml2 (see the script)
 cmake -B build-pkg -S . \
       -DCMAKE_BUILD_TYPE=Release \
       -DNPP_RES_DIR=/usr/share/nextpad-plus-plus \
-      -DCMAKE_INSTALL_PREFIX=/usr
+      -DCMAKE_INSTALL_PREFIX=/usr \
+      -DNPP_LIBXML2_STATIC_PREFIX="$XMLPREFIX" \
+      -DNPP_STATIC_NCURSES=ON \
+      -DNPP_BUILD_TUI=ON
 cmake --build build-pkg -j"$JOBS"
 DESTDIR="$STAGE" cmake --install build-pkg > /dev/null
+# (AppStream metainfo.xml is installed by the CMake install rules.)
+
+# APT-repo subscription (Chrome-style): ship the release public keyring +
+# a sources.list.d entry so machines that installed once from the website
+# receive signed updates via the normal update mechanism. Only when the
+# committed public keyring exists (packaging/apt-repo/README.md step 2) —
+# keyless builds still produce a valid standalone package.
+SOURCES_CONFFILE=""
+if [ -f packaging/apt-repo/nextpad-archive-keyring.gpg ]; then
+    install -Dm644 packaging/apt-repo/nextpad-archive-keyring.gpg \
+        "$STAGE/usr/share/keyrings/nextpad-archive-keyring.gpg"
+    install -Dm644 packaging/apt-repo/nextpad.sources \
+        "$STAGE/etc/apt/sources.list.d/nextpad.sources"
+    SOURCES_CONFFILE="/etc/apt/sources.list.d/nextpad.sources"
+    echo "── apt-repo subscription included (keyring + nextpad.sources)"
+else
+    echo "── NOTE: no packaging/apt-repo/nextpad-archive-keyring.gpg —" \
+         "building WITHOUT the apt-repo subscription"
+fi
 
 mkdir -p "$STAGE/DEBIAN"
 
-# The binary links gtk4/glib/uchardet/libstdc++ (NOT libadwaita — checked
+# The binary links gtk4/glib/uchardet/libstdc++ (NOT libadwaita — checked;
+# libxml2 is linked STATICALLY — Ubuntu 26 dropped the libxml2 soname/package
 # via ldd 2026-07-23); libscintilla.so ships inside the package itself.
 # unzip: Plugins Admin archive extraction. git: the Git side panel.
 cat > "$STAGE/DEBIAN/control" <<EOF
@@ -52,8 +76,8 @@ Section: editors
 Priority: optional
 Architecture: $ARCH
 Maintainer: Andrew Letov <aletik@gmail.com>
-Depends: libgtk-4-1, libglib2.0-0t64, libuchardet0, libstdc++6, libc6
-Recommends: unzip, git
+Depends: libgtk-4-1, libglib2.0-0t64 | libglib2.0-0, libuchardet0, libstdc++6, libc6, curl
+Recommends: unzip, git, wl-clipboard | xclip
 Description: Multi-tab text editor (Linux port of Notepad++)
  Nextpad++ is a native Linux port of the Notepad++ text editor, built on
  Scintilla and Lexilla with GTK 4. Multi-tab editing, syntax highlighting
@@ -64,10 +88,15 @@ Description: Multi-tab text editor (Linux port of Notepad++)
 EOF
 
 # /etc/apparmor.d/nextpad-plus-plus is admin-editable config — mark it a
-# conffile so local edits survive upgrades.
+# conffile so local edits survive upgrades. Same for the apt-repo
+# subscription: deleting it is the supported "no more updates" opt-out and
+# must survive upgrades (which arrive VIA that repo).
 cat > "$STAGE/DEBIAN/conffiles" <<EOF
 /etc/apparmor.d/nextpad-plus-plus
 EOF
+if [ -n "$SOURCES_CONFFILE" ]; then
+    echo "$SOURCES_CONFFILE" >> "$STAGE/DEBIAN/conffiles"
+fi
 
 # postinst: ldconfig for the bundled libscintilla.so, then load the AppArmor
 # userns profile so WebKitGTK-based plugins can run their sandbox on
@@ -109,7 +138,10 @@ EOF
 chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
 chmod 644 "$STAGE/DEBIAN/conffiles"
 
-OUT="Nextpad++v${VER}_${ARCH}.deb"
+# Every packaging script writes to dist/ — the one place release artifacts
+# live, and what release-all.sh and the apt-repo kit read from.
+mkdir -p dist
+OUT="dist/Nextpad++v${VER}_${ARCH}.deb"
 dpkg-deb --root-owner-group --build "$STAGE" "$OUT"
 echo "── Built $OUT"
 dpkg-deb -I "$OUT" | sed -n '1,12p'

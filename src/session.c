@@ -173,6 +173,21 @@ static gboolean session_wants_doc(NppDoc *d)
 static gboolean s_session_disabled;
 void session_set_disabled(gboolean d) { s_session_disabled = d; }
 
+/* GAP-132 — TRUE once the AUTOMATIC (default-file) restore of this run
+ * actually reopened at least one document. Feeds the empty-session
+ * preserve guard in session_save() below; an -openSession restore does
+ * NOT count (it read a different file than the one the guard protects). */
+static gboolean s_did_restore;
+
+/* GAP-132 — macOS sessionPersistenceEnabled (MainWindowController.mm:11543):
+ * remember-session pref ON and -nosession absent. The single seam for the
+ * automatic exit-path decisions; keeps main.c's two quit routes and
+ * editor_close_all_quit from re-deriving (and diverging on) the rule. */
+gboolean session_persistence_enabled(void)
+{
+    return g_prefs.remember_session && !s_session_disabled;
+}
+
 void session_save(void)
 {
     if (s_session_disabled) return;
@@ -184,17 +199,32 @@ void session_save(void)
     GPtrArray *docs = editor_all_docs();
     NppDoc *active_doc = editor_current_doc();
 
-    int active_saved = 0;
-    {
-        int emitted = 0;
-        for (guint i = 0; i < docs->len; i++) {
-            NppDoc *d = g_ptr_array_index(docs, i);
-            if (!session_wants_doc(d)) continue;
-            if (d == active_doc) { active_saved = emitted; break; }
-            emitted++;
-        }
-        /* active doc not in the saved subset → clamp to 0 (handled by
-         * restore's bounds check anyway). */
+    int active_saved = 0;   /* active doc not in the saved subset → 0
+                             * (handled by restore's bounds check anyway) */
+    int emitted_total = 0;
+    for (guint i = 0; i < docs->len; i++) {
+        NppDoc *d = g_ptr_array_index(docs, i);
+        if (!session_wants_doc(d)) continue;
+        if (d == active_doc) active_saved = emitted_total;
+        emitted_total++;
+    }
+
+    /* GAP-132 — empty-session preserve guard (macOS issue #87, refined —
+     * MainWindowController.mm:4610-4622). Original case: pref toggled OFF,
+     * quit (save skipped), relaunch to one empty untitled tab, pref back
+     * ON, quit — without the guard that empty quit wipes the prior
+     * session. Refinement: if THIS run actually restored the session, an
+     * empty save means the user deliberately closed everything — honor it.
+     *   s_did_restore | emitted_total==0 → action
+     *   ──────────────┼──────────────────────────────
+     *   TRUE          | write the empty session (user's close persists)
+     *   FALSE         | return — preserve the prior session.xml
+     * Returning here also skips backup_quarantine_stale(): with zero
+     * emitted docs the active set is empty, so the sweep would quarantine
+     * EVERY snapshot the preserved session still references. */
+    if (emitted_total == 0 && !s_did_restore) {
+        g_ptr_array_free(docs, TRUE);
+        return;
     }
 
     GString *xml = g_string_new(
@@ -221,8 +251,13 @@ void session_save(void)
         if (!session_wants_doc(doc)) continue;
 
         ScintillaObject *s = SCINTILLA(doc->sci);
-        sptr_t startPos     = scintilla_send_message(s, SCI_GETSELECTIONSTART, 0, 0);
-        sptr_t endPos       = scintilla_send_message(s, SCI_GETSELECTIONEND,   0, 0);
+        /* GAP-132c — Windows/macOS session format: startPos is the ANCHOR
+         * and endPos the CARET (MainWindowController.mm:4553-4554), so a
+         * backward selection records startPos > endPos and the direction
+         * survives the round-trip. The old GETSELECTIONSTART/END pair
+         * normalised the order and lost it. */
+        sptr_t startPos     = scintilla_send_message(s, SCI_GETANCHOR,     0, 0);
+        sptr_t endPos       = scintilla_send_message(s, SCI_GETCURRENTPOS, 0, 0);
         sptr_t selMode      = scintilla_send_message(s, SCI_GETSELECTIONMODE,  0, 0);
         sptr_t first_line   = scintilla_send_message(s, SCI_GETFIRSTVISIBLELINE,0, 0);
         sptr_t xoffset      = scintilla_send_message(s, SCI_GETXOFFSET,        0, 0);
@@ -250,7 +285,7 @@ void session_save(void)
             " language=\"%s\""
             " userReadOnly=\"%s\""
             " customTabName=\"%s\""
-            " tabColorId=\"%d\" pinned=\"%s\""
+            " tabColorId=\"%d\" pinned=\"%s\" RTL=\"%s\""
             " backupFilePath=\"%s\""
             " bookmarks=\"%s\""
             " folds=\"%s\" />\n",
@@ -264,6 +299,7 @@ void session_save(void)
             doc->user_readonly ? "yes" : "no",
             esc_custom,
             doc->color_tag, doc->pinned ? "yes" : "no",
+            editor_text_direction_rtl(doc->sci) ? "yes" : "no",
             esc_backup,
             bookmarks, folds);
 
@@ -288,10 +324,27 @@ void session_save(void)
 
     GError *err = NULL;
     if (!g_file_set_contents(session_path(), xml->str, -1, &err)) {
-        g_warning("session_save: %s", err->message);
+        /* GAP-177 (macOS 865ba06) — the surviving OLD session.xml still
+         * references the previous backups, and the quarantine below keys
+         * off THIS session's references. Bail before it, or freshly
+         * claimed snapshots would be swept while the old ones are what
+         * the next launch will actually read. */
+        g_warning("session_save: %s — keeping the previous session and "
+                  "skipping the backup quarantine", err->message);
         g_error_free(err);
+        g_string_free(xml, TRUE);
+        return;
     }
     g_string_free(xml, TRUE);
+
+    /* GAP-116a (macOS 5e1c814) — quarantine backup files no longer
+     * referenced by any open editor, NON-destructively: moved to
+     * backup/.trash/<stamp>/ and aged out after a week. Runs here, at
+     * the end of the session save, exactly like macOS saveSession.
+     * Retro-cleans Save-As orphans (the old-basename snapshot is
+     * unreferenced the moment the doc's path changes) and, later, the
+     * old-style names left behind by the GAP-116 backup renaming. */
+    backup_quarantine_stale();
 }
 
 /* ------------------------------------------------------------------ */
@@ -314,6 +367,7 @@ typedef struct {
     int   user_readonly;
     int   tab_color;      /* 0 = none, 1..5 */
     int   pinned;
+    int   rtl;      /* GAP-153 — macOS session RTL field */
     char  backup_filepath[1024];
     gchar *bookmarks;     /* heap-allocated CSV */
     gchar *folds;         /* heap-allocated CSV */
@@ -394,6 +448,7 @@ static void xml_start(GMarkupParseContext *ctx, const gchar *el,
         else if (!strcmp(k, "untitledIndex"))    e->untitled_index = atoi(v);
         else if (!strcmp(k, "tabColorId"))       e->tab_color = atoi(v);
         else if (!strcmp(k, "pinned"))           e->pinned = !strcmp(v, "yes");
+        else if (!strcmp(k, "RTL"))              e->rtl = !strcmp(v, "yes");
         else if (!strcmp(k, "backupFilePath"))   g_strlcpy(e->backup_filepath, v, sizeof(e->backup_filepath));
         else if (!strcmp(k, "bookmarks"))        e->bookmarks = g_strdup(v);
         else if (!strcmp(k, "folds"))            e->folds = g_strdup(v);
@@ -460,6 +515,28 @@ void session_restore_from(const char *path)
     int restored = 0;
     int last_page = -1;
 
+    /* GH #7 — the startup placeholder "new 1". editor_open_path adopts a
+     * pristine empty untitled tab in place (file entries consume it), but
+     * the untitled-snapshot branch below creates a NEW doc, so a session
+     * whose only tab was a dirty scratchpad restored NEXT TO the
+     * placeholder: two "New 1" tabs, one empty. Remember the lone
+     * pristine untitled now; if the restore brought anything in and it is
+     * STILL pristine afterwards, close it (macOS restoreLastSession never
+     * creates the placeholder in the first place). */
+    NppDoc *placeholder = NULL;
+    {
+        GPtrArray *docs = editor_all_docs();
+        if (docs->len == 1) {
+            NppDoc *d0 = g_ptr_array_index(docs, 0);
+            if (d0 && d0->sci && !d0->filepath &&
+                !(d0->custom_name && d0->custom_name[0]) && !d0->modified &&
+                scintilla_send_message(SCINTILLA(d0->sci),
+                                       SCI_GETLENGTH, 0, 0) == 0)
+                placeholder = d0;
+        }
+        g_ptr_array_free(docs, TRUE);
+    }
+
     for (int i = 0; i < st.count; i++) {
         SessionEntry *e = &st.entries[i];
         gboolean untitled = (e->filepath[0] == '\0');
@@ -470,15 +547,16 @@ void session_restore_from(const char *path)
              * is nothing to restore. resolve_backup_path remaps paths
              * recorded before the config-dir migration (GAP-59). */
             gchar *content = NULL;
+            gsize  content_len = 0;
             gchar *bp = e->backup_filepath[0]
                 ? resolve_backup_path(e->backup_filepath) : NULL;
-            if (bp) g_file_get_contents(bp, &content, NULL, NULL);
-            g_free(bp);
+            if (bp) g_file_get_contents(bp, &content, &content_len, NULL);
             /* A renamed-but-empty tab restores with no content (macOS
              * #177: organizational tabs survive relaunch); anything else
              * without a readable snapshot has nothing to restore. */
             if (!content &&
                 !(e->custom_name && e->custom_name[0])) {
+                g_free(bp);
                 g_free(e->bookmarks); g_free(e->folds); g_free(e->custom_name);
                 continue;
             }
@@ -491,9 +569,20 @@ void session_restore_from(const char *path)
                     g_free(nd->custom_name);
                     nd->custom_name = g_strdup(e->custom_name);
                 }
-                if (content)
-                    scintilla_send_message(SCINTILLA(nd->sci), SCI_SETTEXT,
-                                           0, (sptr_t)content);
+                if (content) {
+                    /* Length-aware insert (macOS parity): SETTEXT
+                     * strlen()s and truncates at the first NUL — a
+                     * snapshot of a binary/NUL-embedded buffer must
+                     * restore byte-complete. GOTOPOS 0 keeps SETTEXT's
+                     * caret-at-start when no selection was recorded. */
+                    scintilla_send_message(SCINTILLA(nd->sci), SCI_CLEARALL, 0, 0);
+                    scintilla_send_message(SCINTILLA(nd->sci), SCI_ADDTEXT,
+                                           (uptr_t)content_len, (sptr_t)content);
+                    /* GAP-175 — snapshots restore with their own EOLs. */
+                    scintilla_send_message(SCINTILLA(nd->sci), SCI_SETEOLMODE,
+                        (uptr_t)editor_detect_eol(content, content_len), 0);
+                    scintilla_send_message(SCINTILLA(nd->sci), SCI_GOTOPOS, 0, 0);
+                }
                 /* Restoring is not editing — reset the change-history
                  * baseline (needs an empty undo stack; the restore
                  * itself is not undoable, which is fine on a fresh
@@ -504,9 +593,19 @@ void session_restore_from(const char *path)
                 /* No SETSAVEPOINT: the buffer is intentionally left in
                  * the modified state (it has no on-disk home yet).
                  * Re-snapshot right away so a crash before the next
-                 * clean quit still has an on-disk copy to restore. */
+                 * clean quit still has an on-disk copy to restore.
+                 * GAP-116: adopt the recorded claim first so the
+                 * re-snapshot reuses the SAME backup file (stable path
+                 * across sessions — the macOS backupFilePath contract)
+                 * instead of claiming a fresh one and orphaning it. */
+                if (bp) {
+                    g_free(nd->backup_filepath);
+                    nd->backup_filepath = bp;
+                    bp = NULL;
+                }
                 backup_snapshot_now(nd);
             }
+            g_free(bp);
             g_free(content);
         } else {
             if (!g_file_test(e->filepath, G_FILE_TEST_EXISTS)) {
@@ -520,14 +619,15 @@ void session_restore_from(const char *path)
              * calls backup_clean() and deletes the snapshot from disk.
              * (Verified live — reading after open finds the file gone.) */
             gchar *backup_content = NULL;
+            gsize  backup_len = 0;
+            gchar *bp = NULL;
             if (e->backup_filepath[0]) {
-                gchar *bp = resolve_backup_path(e->backup_filepath);
-                if (bp) {
-                    g_file_get_contents(bp, &backup_content, NULL, NULL);
-                    g_free(bp);
-                }
+                bp = resolve_backup_path(e->backup_filepath);
+                if (bp)
+                    g_file_get_contents(bp, &backup_content, &backup_len, NULL);
             }
             if (!editor_open_path(e->filepath)) {
+                g_free(bp);
                 g_free(backup_content);
                 g_free(e->bookmarks); g_free(e->folds); g_free(e->custom_name);
                 continue;
@@ -540,20 +640,47 @@ void session_restore_from(const char *path)
             if (backup_content) {
                 NppDoc *bd = editor_current_doc();
                 if (bd) {
+                    /* Length-aware insert (macOS parity) — see the
+                     * untitled-snapshot site above for the rationale. */
                     scintilla_send_message(SCINTILLA(bd->sci),
-                                           SCI_SETTEXT, 0,
+                                           SCI_CLEARALL, 0, 0);
+                    scintilla_send_message(SCINTILLA(bd->sci),
+                                           SCI_ADDTEXT, (uptr_t)backup_len,
                                            (sptr_t)backup_content);
+                    /* GAP-175 — the backup, not the disk copy, sets EOL. */
+                    scintilla_send_message(SCINTILLA(bd->sci), SCI_SETEOLMODE,
+                        (uptr_t)editor_detect_eol(backup_content, backup_len), 0);
+                    scintilla_send_message(SCINTILLA(bd->sci),
+                                           SCI_GOTOPOS, 0, 0);
                     scintilla_send_message(SCINTILLA(bd->sci),
                                            SCI_EMPTYUNDOBUFFER, 0, 0);
                     changehistory_clear(bd->sci);
-                    /* The open-time savepoint deleted the on-disk
-                     * snapshot (SAVEPOINTREACHED → backup_clean).
-                     * Re-snapshot immediately so a crash before the
-                     * next clean quit doesn't lose the edits. */
+                    /* GAP-116: since backup_clean() now removes only a
+                     * doc's OWN claim, the open-time savepoint no longer
+                     * deletes this snapshot. Adopt the recorded claim so
+                     * the re-snapshot reuses the same backup file across
+                     * sessions (macOS backupFilePath contract). */
+                    if (bp) {
+                        g_free(bd->backup_filepath);
+                        bd->backup_filepath = bp;
+                        bp = NULL;
+                    }
                     backup_snapshot_now(bd);
                 }
                 g_free(backup_content);
+            } else if (e->encoding[0]) {
+                /* GAP-121 — re-decode with the SESSION's charset when it
+                 * differs from what open-time detection guessed. The old
+                 * relabel-only restore showed mojibake for any encoding
+                 * uchardet can't sniff (CP861, short Windows-1253 files,
+                 * …). Skipped when backup content was applied — that
+                 * text is already UTF-8 and newer than the disk copy. */
+                NppDoc *rd = editor_current_doc();
+                if (rd && rd->encoding &&
+                    strcmp(rd->encoding, e->encoding) != 0)
+                    editor_reload_as(e->encoding);
             }
+            g_free(bp);
         }
 
         NppDoc *doc = editor_current_doc();
@@ -563,7 +690,13 @@ void session_restore_from(const char *path)
             scintilla_send_message(s, SCI_SETXOFFSET,         (uptr_t)e->xoffset, 0);
             if (e->scroll_width > 0)
                 scintilla_send_message(s, SCI_SETSCROLLWIDTH, (uptr_t)e->scroll_width, 0);
-            if (e->start_pos >= 0 && e->end_pos >= e->start_pos) {
+            /* GAP-132c — startPos=anchor, endPos=caret (Windows format);
+             * a backward selection has endPos < startPos and SCI_SETSEL
+             * (anchor, caret) handles either order. The old
+             * `end >= start` requirement silently DROPPED backward
+             * selections, leaving the caret at 0. Old Linux sessions
+             * (always start <= end) still restore identically. */
+            if (e->start_pos >= 0 && e->end_pos >= 0) {
                 scintilla_send_message(s, SCI_SETSELECTIONMODE, (uptr_t)e->sel_mode, 0);
                 scintilla_send_message(s, SCI_SETSEL, (uptr_t)e->start_pos, (sptr_t)e->end_pos);
             }
@@ -596,6 +729,8 @@ void session_restore_from(const char *path)
                 editor_set_tab_color(doc->sci, e->tab_color);
             if (e->pinned)
                 editor_set_tab_pinned(doc->sci, TRUE);
+            if (e->rtl)   /* GAP-153 — full setup: bidi + keys + wrap */
+                editor_set_text_direction(doc->sci, TRUE);
             if (e->bookmarks && *e->bookmarks)
                 apply_csv_lines(doc->sci, e->bookmarks, apply_bookmark_line);
             if (e->folds && *e->folds)
@@ -609,10 +744,42 @@ void session_restore_from(const char *path)
         g_free(e->folds);
     }
 
+    /* GH #7 — drop the untouched placeholder (see above). Guard that it
+     * still exists and stayed pristine: a file entry may have adopted it
+     * (filepath set) and the user cannot have typed into it mid-restore. */
+    if (restored > 0 && placeholder) {
+        GPtrArray *docs = editor_all_docs();
+        gboolean alive = FALSE;
+        for (guint i = 0; i < docs->len && !alive; i++)
+            alive = (g_ptr_array_index(docs, i) == placeholder);
+        g_ptr_array_free(docs, TRUE);
+        gboolean pristine =
+            alive && !placeholder->filepath && !placeholder->modified &&
+            !(placeholder->custom_name && placeholder->custom_name[0]) &&
+            scintilla_send_message(SCINTILLA(placeholder->sci),
+                                   SCI_GETLENGTH, 0, 0) == 0;
+        if (pristine)
+            editor_close_sci(placeholder->sci);
+        if (g_getenv("NPP_SESSION_DEBUG")) {
+            GPtrArray *after = editor_all_docs();
+            g_message("[session] restored=%d placeholder=%s tabs=%u",
+                      restored, pristine ? "closed" : "kept", after->len);
+            g_ptr_array_free(after, TRUE);
+        }
+    }
+
     if (last_page >= 0) {
         GtkWidget *nb = editor_get_notebook();
         gtk_notebook_set_current_page(GTK_NOTEBOOK(nb), last_page);
     }
+
+    /* GAP-132 — arm the empty-session guard: the DEFAULT session was
+     * genuinely restored this run, so a later save of zero docs means the
+     * user closed everything on purpose. Explicit -openSession restores
+     * (path != NULL) leave the guard armed in preserve mode. */
+    if (!path && restored > 0)
+        s_did_restore = TRUE;
+
     g_free(st.entries);
 }
 

@@ -4,6 +4,7 @@
 #include "findreplace.h"
 #include "gtk_compat.h"
 #include "sci_c.h"
+#include "editor.h"   /* editor_display_section_centered (GAP-131) */
 #include "i18n.h"
 #include "prefs.h"
 #include "searchresults.h"
@@ -22,7 +23,7 @@
 
 #define SCFIND_WHOLEWORD        0x2
 #define SCFIND_REGEXP           0x00200000
-#define SCFIND_POSIX            0x00400000
+#define SCFIND_CXX11REGEX       0x00800000
 
 /* ------------------------------------------------------------------ */
 /* Module state                                                        */
@@ -63,7 +64,15 @@ static sptr_t sci_msg(GtkWidget *sci, unsigned int m, uptr_t w, sptr_t l)
     return scintilla_send_message(SCINTILLA(sci), m, w, l);
 }
 
-/* Expand extended escape sequences: \n \r \t \0 \xNN */
+/* Expand extended escape sequences: \n \r \t \0 \\ \xNN (\XNN).
+ * Mirrors macOS SearchEngine.mm expandExtendedString byte-for-byte:
+ * \\ collapses to one backslash, \x/\X take exactly two hex digits and
+ * stay literal when the digits are missing or invalid; any other escape
+ * passes through unchanged. Exported (findreplace_expand_extended) for
+ * Find/Replace in Files (GAP-122), which shares Extended semantics. */
+char *findreplace_expand_extended(const char *s);
+static char *expand_extended(const char *s);
+char *findreplace_expand_extended(const char *s) { return expand_extended(s); }
 static char *expand_extended(const char *s)
 {
     size_t len = strlen(s);
@@ -71,27 +80,30 @@ static char *expand_extended(const char *s)
     size_t j   = 0;
     for (size_t i = 0; i < len; i++) {
         if (s[i] == '\\' && i + 1 < len) {
-            i++;
-            switch (s[i]) {
-            case 'n': out[j++] = '\n'; break;
-            case 'r': out[j++] = '\r'; break;
-            case 't': out[j++] = '\t'; break;
-            case '0': out[j++] = '\0'; break;
-            case 'x':
-                if (i + 2 < len) {
-                    char hex[3] = {s[i+1], s[i+2], 0};
-                    out[j++] = (char)strtol(hex, NULL, 16);
-                    i += 2;
+            char next = s[i + 1];
+            switch (next) {
+            case 'n':  out[j++] = '\n'; i++; continue;
+            case 'r':  out[j++] = '\r'; i++; continue;
+            case 't':  out[j++] = '\t'; i++; continue;
+            case '0':  out[j++] = '\0'; i++; continue;
+            case '\\': out[j++] = '\\'; i++; continue;
+            case 'x': case 'X':
+                if (i + 3 < len) {
+                    char hex[3] = {s[i+2], s[i+3], 0};
+                    char *end   = NULL;
+                    long val    = strtol(hex, &end, 16);
+                    if (end == hex + 2) {
+                        out[j++] = (char)val;
+                        i += 3;
+                        continue;
+                    }
                 }
                 break;
             default:
-                out[j++] = '\\';
-                out[j++] = s[i];
                 break;
             }
-        } else {
-            out[j++] = s[i];
         }
+        out[j++] = s[i];
     }
     out[j] = '\0';
     return out;
@@ -103,6 +115,7 @@ typedef enum { MODE_NORMAL, MODE_EXTENDED, MODE_REGEX, MODE_FUZZY } SearchMode;
  * findreplace_set_options / findreplace_set_mark_options (i.e. by the
  * 5-tab find window and macro replay); findreplace_show() resets them. */
 static gboolean s_in_selection  = FALSE;   /* scope loop ops to selection */
+static gboolean s_backward      = FALSE;   /* GAP-163e — Replace-All dir  */
 static gboolean s_dot_matches_nl = FALSE;  /* regex: . matches \n         */
 static gboolean s_mark_purge    = FALSE;   /* Mark All: clear old marks   */
 static gboolean s_mark_bookmark = FALSE;   /* Mark All: bookmark hit lines*/
@@ -113,7 +126,12 @@ static int build_flags(gboolean match_case, gboolean whole_word, SearchMode mode
     int flags = 0;
     if (match_case) flags |= SCFIND_MATCHCASE;
     if (whole_word && mode != MODE_REGEX) flags |= SCFIND_WHOLEWORD;
-    if (mode == MODE_REGEX) flags |= SCFIND_REGEXP | SCFIND_POSIX;
+    /* SCFIND_CXX11REGEX, never SCFIND_POSIX (macOS SearchEngine.mm issue
+     * #108): POSIX selects Scintilla's RESearch engine, which lacks `|`,
+     * lookaheads, non-capturing groups and `\b`/`\d`/`\w`. Our SCI_OWNREGEX
+     * backend (patch 0005) ignores both bits, but the flag word is visible
+     * to macro recording and plugins, so keep it dialect-truthful. */
+    if (mode == MODE_REGEX) flags |= SCFIND_REGEXP | SCFIND_CXX11REGEX;
     return flags;
 }
 
@@ -232,10 +250,18 @@ typedef struct { const char *path; } FuzzyEmit;
 static gboolean fuzzy_emit_cb(sptr_t line, sptr_t start, sptr_t end,
                               const char *text, void *ud)
 {
-    (void)start; (void)end;
     const char *p = text;
     while (*p == ' ' || *p == '\t') p++;   /* strip leading ws like regex path */
-    searchresults_add_hit(((FuzzyEmit *)ud)->path, (int)(line + 1), p);
+    /* GAP-143: span byte offsets within the stripped line text. */
+    sptr_t lstart = sci_msg(s_sci, SCI_POSITIONFROMLINE, (uptr_t)line, 0);
+    long ms = (long)(start - lstart) - (long)(p - text);
+    long ml = (long)(end - start);
+    long plen = (long)strlen(p);
+    if (ms < 0) { ml += ms; ms = 0; }
+    if (ms + ml > plen) ml = plen - ms;
+    gboolean ok = (ms >= 0 && ms < plen && ml > 0);
+    searchresults_add_hit(((FuzzyEmit *)ud)->path, (int)(line + 1), p,
+                          ok ? (int)ms : -1, ok ? (int)ml : 0);
     return TRUE;
 }
 
@@ -281,8 +307,9 @@ static gboolean fuzzy_find(const char *needle, gboolean match_case,
 
     gboolean found = (chosen != NULL);
     if (chosen) {
-        sci_msg(s_sci, SCI_SETSEL, (uptr_t)chosen->start, chosen->end);
-        sci_msg(s_sci, SCI_SCROLLCARET, 0, 0);
+        /* GAP-131 — center off-screen matches (macOS fbb0323). */
+        editor_display_section_centered(s_sci, chosen->start, chosen->end,
+                                        forward);
     }
     g_array_free(spans, TRUE);
     return found;
@@ -347,8 +374,10 @@ static gboolean find_in_sci(gboolean forward)
 
     if (found >= 0) {
         sptr_t target_end = sci_msg(s_sci, SCI_GETTARGETEND, 0, 0);
-        sci_msg(s_sci, SCI_SETSEL,       (uptr_t)found, target_end);
-        sci_msg(s_sci, SCI_SCROLLCARET,  0, 0);
+        /* GAP-131 — center off-screen matches (macOS fbb0323); every
+         * Find Next / F3 / Shift+F3 / Select-and-Find / macro replay
+         * funnels through here. */
+        editor_display_section_centered(s_sci, found, target_end, forward);
         gtk_label_set_text(GTK_LABEL(s_status), "");
         return TRUE;
     }
@@ -420,8 +449,24 @@ static int do_replace_all(void)
     sci_msg(s_sci, SCI_SETSEARCHFLAGS, (uptr_t)flags, 0);
     sci_msg(s_sci, SCI_BEGINUNDOACTION,0, 0);
 
+    /* GAP-163e — macOS SearchEngine replaceAllInView range: selection
+     * when In-Selection; whole doc when Wrap; else caret-to-edge in the
+     * search direction. (Find-All/Count keep whole-doc via loop_range —
+     * issue #235 semantics.) */
     sptr_t pos, range_end;
-    loop_range(&pos, &range_end);
+    gboolean wrap = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s_chk_wrap));
+    if (s_in_selection) {
+        loop_range(&pos, &range_end);
+    } else if (wrap) {
+        pos = 0;
+        range_end = sci_msg(s_sci, SCI_GETLENGTH, 0, 0);
+    } else if (s_backward) {
+        pos = 0;
+        range_end = sci_msg(s_sci, SCI_GETCURRENTPOS, 0, 0);
+    } else {
+        pos = sci_msg(s_sci, SCI_GETCURRENTPOS, 0, 0);
+        range_end = sci_msg(s_sci, SCI_GETLENGTH, 0, 0);
+    }
     int count = 0;
 
     while (pos < range_end) {
@@ -684,6 +729,18 @@ void findreplace_show(GtkWidget *parent_window, const char *find_text, gboolean 
 void findreplace_find_next(void) { find_in_sci(TRUE);  }
 void findreplace_find_prev(void) { find_in_sci(FALSE); }
 
+/* GAP-163 — semantics hooks (see findreplace.h). */
+void findreplace_set_in_selection(gboolean on) { s_in_selection = on; }
+void findreplace_set_backward(gboolean back)   { s_backward = back; }
+gboolean findreplace_has_needle(void)
+{
+    if (!s_dialog) return FALSE;
+    const char *t = gtk_entry_get_text(GTK_ENTRY(s_find_entry));
+    return t && *t;
+}
+gboolean findreplace_find_next_b(void) { return find_in_sci(TRUE);  }
+gboolean findreplace_find_prev_b(void) { return find_in_sci(FALSE); }
+
 /* ------------------------------------------------------------------ */
 /* Phase F find-dialog wiring — public helpers that read the currently  */
 /* installed options (set via findreplace_set_options) and run the same */
@@ -755,16 +812,21 @@ int findreplace_find_all_current(void) {
     if (!prep_search(&needle, &needle_raw, &needle_len, &flags, &mode)) return 0;
 
     NppDoc *doc = editor_current_doc();
-    const char *path = (doc && doc->filepath) ? doc->filepath : "(untitled)";
+    /* GAP-117: record an unsaved tab under its display name ("new 1") so
+     * result navigation can resolve it back to the tab by name. */
+    char nbuf[128];
+    const char *path = (doc && doc->filepath) ? doc->filepath
+                     : doc ? editor_doc_display_name(doc, nbuf, sizeof nbuf)
+                           : "(untitled)";
 
     if (mode == (int)MODE_FUZZY) {
         gboolean mc = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s_chk_case));
-        searchresults_begin(needle_raw);
+        searchresults_begin(needle_raw, 3 /* Fuzzy */, mc, FALSE);
         int total = fuzzy_scan(needle_raw, mc, NULL, NULL);
         searchresults_add_file(path, total);
         FuzzyEmit fe = { path };
         fuzzy_scan(needle_raw, mc, fuzzy_emit_cb, &fe);
-        searchresults_end(total, 1);
+        searchresults_end(total, 1, 1);
         searchresults_set_visible(TRUE);
         return total;
     }
@@ -773,7 +835,9 @@ int findreplace_find_all_current(void) {
     sptr_t range_start, doc_len;
     loop_range(&range_start, &doc_len);
 
-    searchresults_begin(needle_raw);
+    searchresults_begin(needle_raw, mode,
+                        (flags & SCFIND_MATCHCASE) != 0,
+                        (flags & SCFIND_WHOLEWORD) != 0);
 
     int total = 0;
     sptr_t pos = range_start;
@@ -810,15 +874,24 @@ int findreplace_find_all_current(void) {
             /* Strip leading whitespace for readability — macOS does same. */
             char *p = buf;
             while (*p == ' ' || *p == '\t') p++;
-            searchresults_add_hit(path, (int)(line + 1), p);
+            /* GAP-143: match span within the stripped text; clamp to
+             * this line (a regex can span lines). */
+            long ms = (long)(found - lstart) - (long)(p - buf);
+            long ml = (long)(end - found);
+            long plen = (long)strlen(p);
+            if (ms < 0) { ml += ms; ms = 0; }
+            if (ms + ml > plen) ml = plen - ms;
+            gboolean ok = (ms >= 0 && ms < plen && ml > 0);
+            searchresults_add_hit(path, (int)(line + 1), p,
+                                  ok ? (int)ms : -1, ok ? (int)ml : 0);
             g_free(buf);
         } else {
-            searchresults_add_hit(path, (int)(line + 1), "");
+            searchresults_add_hit(path, (int)(line + 1), "", -1, 0);
         }
         pos = (end > found) ? end : found + 1;
     }
 
-    searchresults_end(total, 1);
+    searchresults_end(total, 1, 1);
     searchresults_set_visible(TRUE);
 
     if (needle != needle_raw) free(needle);
@@ -841,12 +914,26 @@ int findreplace_mark_all(void) {
     guint flags = 0;
     if (!prep_search(&needle, &needle_raw, &needle_len, &flags, &mode)) return 0;
 
-    /* "Purge for each search" — drop previous marks first. */
-    if (s_mark_purge) findreplace_clear_marks();
+    /* "Purge for each search" — drop previous marks first. Bookmarks
+     * go too, but ONLY when this operation bookmarks lines (macOS
+     * SearchEngine markAllInView purge branch, GAP-144 — a purge with
+     * Bookmark-line off leaves earlier bookmarks alone, unlike the
+     * unconditional "Clear all marks" button). */
+    if (s_mark_purge) {
+        sci_msg(s_sci, SCI_SETINDICATORCURRENT, NPP_FIND_MARK_INDICATOR, 0);
+        sci_msg(s_sci, SCI_INDICATORCLEARRANGE, 0,
+                sci_msg(s_sci, SCI_GETLENGTH, 0, 0));
+        if (s_mark_bookmark)
+            sci_msg(s_sci, SCI_MARKERDELETEALL, SC_MARKNUM_BOOKMARK, 0);
+    }
 
     sci_msg(s_sci, SCI_SETSEARCHFLAGS, (uptr_t)flags, 0);
     sci_msg(s_sci, SCI_INDICSETSTYLE,  NPP_FIND_MARK_INDICATOR, INDIC_ROUNDBOX);
-    sci_msg(s_sci, SCI_INDICSETFORE,   NPP_FIND_MARK_INDICATOR, 0x0080FF); /* orange BGR */
+    /* GAP-144 — the macOS value verbatim (SearchEngine.mm:733). Its
+     * comment says "orange" but 0xFF8000 in Scintilla BGR is azure
+     * blue — the VALUE is the parity contract, both ports render it
+     * identically. (The old 0x0080FF here was the byte-reversal.) */
+    sci_msg(s_sci, SCI_INDICSETFORE,   NPP_FIND_MARK_INDICATOR, 0xFF8000);
     sci_msg(s_sci, SCI_INDICSETALPHA,  NPP_FIND_MARK_INDICATOR, 100);
     sci_msg(s_sci, SCI_SETINDICATORCURRENT, NPP_FIND_MARK_INDICATOR, 0);
 
@@ -881,4 +968,8 @@ void findreplace_clear_marks(void) {
     sci_msg(s_sci, SCI_SETINDICATORCURRENT, NPP_FIND_MARK_INDICATOR, 0);
     sptr_t doc_len = sci_msg(s_sci, SCI_GETLENGTH, 0, 0);
     sci_msg(s_sci, SCI_INDICATORCLEARRANGE, 0, doc_len);
+    /* GAP-144 — "Clear all marks" also drops the bookmark markers that
+     * Mark All's "Bookmark line" placed (macOS FindWindow _clearMarks
+     * sends MARKERDELETEALL 20 unconditionally). */
+    sci_msg(s_sci, SCI_MARKERDELETEALL, SC_MARKNUM_BOOKMARK, 0);
 }

@@ -37,6 +37,7 @@ typedef void        (*SetInfo_t)(NppData);
 typedef struct {
     void          *dl_handle;
     char           name[128];
+    char           dir[512];     /* GAP-157g — .so's directory (icons)  */
     FuncItem      *funcs;
     int            n_funcs;
     BeNotified_t   be_notified;
@@ -81,7 +82,14 @@ static void load_plugin(const char *sopath)
     if (s_n_plugins >= MAX_PLUGINS) return;
 
     void *h = dlopen(sopath, RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return;
+    if (!h) {
+        /* Was a silent skip — which hid every real-world failure class
+         * (missing DT_NEEDED lib, symbol mismatch, confinement denial)
+         * behind "the plugin just doesn't appear". One line, no dialog:
+         * a folder of non-plugin .so files must stay non-fatal. */
+        g_message("plugin: dlopen failed for %s: %s", sopath, dlerror());
+        return;
+    }
 
     GetName_t       get_name     = (GetName_t)      dlsym(h, "getName");
     GetFuncsArray_t get_funcs    = (GetFuncsArray_t) dlsym(h, "getFuncsArray");
@@ -90,6 +98,16 @@ static void load_plugin(const char *sopath)
     IsUnicode_t     is_unicode   = (IsUnicode_t)    dlsym(h, "isUnicode");
 
     if (!get_name || !get_funcs || !be_notified || !msg_proc || !is_unicode) {
+        /* GAP-157f — the ABI strictness (all five exports, GAP-88) is
+         * deliberate, but rejecting SILENTLY cost a debugging session
+         * (CSVLint). Name the missing ones. */
+        g_warning("plugin: rejected %s — missing export(s):%s%s%s%s%s",
+                  sopath,
+                  get_name    ? "" : " getName",
+                  get_funcs   ? "" : " getFuncsArray",
+                  be_notified ? "" : " beNotified",
+                  msg_proc    ? "" : " messageProc",
+                  is_unicode  ? "" : " isUnicode");
         dlclose(h);
         return;
     }
@@ -113,8 +131,20 @@ static void load_plugin(const char *sopath)
     p->funcs   = (n > 0 && funcs) ? funcs : NULL;
     p->n_funcs = (n > 0 && funcs) ? n     : 0;
 
+    /* GAP-157c — separators (pFunc == NULL) get NO cmdID, like macOS
+     * (NppPluginManager.mm:486-489). Saved shortcuts are unaffected:
+     * shortcuts.xml stores the FuncItem INDEX (internalID), not the
+     * runtime cmdID. */
     for (int i = 0; i < p->n_funcs; i++)
-        p->funcs[i].cmdID = s_next_cmd_id++;
+        p->funcs[i].cmdID = p->funcs[i].pFunc ? s_next_cmd_id++ : 0;
+
+    /* GAP-157g — remember where the .so lives: toolbar-icon fallbacks
+     * (toolbar.png / toolbar_dark.png) resolve against this. */
+    {
+        gchar *d = g_path_get_dirname(sopath);
+        g_strlcpy(p->dir, d, sizeof(p->dir));
+        g_free(d);
+    }
 
     s_n_plugins++;
     g_message("plugin: loaded '%s' (%d items) from %s", p->name, p->n_funcs, sopath);
@@ -133,6 +163,12 @@ static void scan_dir(const char *dir)
         char sopath[2048];
         snprintf(sopath, sizeof(sopath), "%s/%s/%s.so",
                  dir, ent->d_name, ent->d_name);
+        /* macOS loadPlugins parity: a subfolder without the eponymous
+         * binary is DATA, not a plugin (plugins/Config is the settings
+         * dir the host itself creates) — skip silently. The loud
+         * dlopen message below stays for .so files that exist but
+         * fail to load. */
+        if (!g_file_test(sopath, G_FILE_TEST_IS_REGULAR)) continue;
         load_plugin(sopath);
     }
     closedir(d);
@@ -161,7 +197,10 @@ void plugin_refresh_handles(void)
 {
     NppDoc *cur = editor_current_doc();
     s_npp_data.scintillaMainHandle = cur ? cur->sci : NULL;
-    s_npp_data.scintillaSecondHandle = split_secondary_current_sci();
+    /* GAP-160 — routing OFF hides the split view from plugins (macOS
+     * falls back to the current editor for everything). */
+    s_npp_data.scintillaSecondHandle =
+        g_prefs.plugin_split_routing ? split_secondary_current_sci() : NULL;
 }
 
 void plugin_load_all(void)
@@ -239,7 +278,8 @@ void plugin_notify_tbmodification(void)
      * TBMODIFICATION back-to-back; plugins register toolbar icons here. */
     SCNotification n2;
     memset(&n2, 0, sizeof(n2));
-    n2.nmhdr.code = NPPN_TBMODIFICATION;
+    n2.nmhdr.code     = NPPN_TBMODIFICATION;
+    n2.nmhdr.hwndFrom = (void *)s_npp_data.nppHandle;   /* GAP-157b */
     plugin_notify_all(&n2);
 }
 
@@ -335,7 +375,18 @@ static long host_msg_cb(unsigned int msg, unsigned long wParam, long lParam)
 static void fire_notification(unsigned int code, void *buffer_id) {
     SCNotification n;
     memset(&n, 0, sizeof(n));
-    n.nmhdr.hwndFrom = NULL;
+    /* GAP-157b — stamp hwndFrom with the host handle plugins were given
+     * in NppData (macOS stamps kHandleNpp the same way,
+     * NppPluginManager.mm:541-543): a Windows-idiom
+     * `hwndFrom == nppData._nppHandle` source filter now matches.
+     * EXCEPTION: NPPN_DOCORDERCHANGED — Windows overloads hwndFrom with
+     * the new tab index there, and the LuaScript port reads it as an
+     * int; keep it NULL (= index unknown) rather than a fake pointer.
+     * SCN_* forwards are untouched: ScintillaGTK stamps the real
+     * emitting widget, which equals scintillaMain/SecondHandle — ports
+     * (ColumnsPlusPlus elastic tabstops) rely on that identity. */
+    n.nmhdr.hwndFrom = (code == NPPN_DOCORDERCHANGED)
+                           ? NULL : (void *)s_npp_data.nppHandle;
     n.nmhdr.idFrom   = (uptr_t)buffer_id;
     n.nmhdr.code     = code;
     /* Use the generic plugin_notify_all dispatcher already wired. */
@@ -354,6 +405,23 @@ void plugin_notify_ready(void)                   { fire_notification(NPPN_READY,
 void plugin_notify_before_shutdown(void)         { fire_notification(NPPN_BEFORESHUTDOWN,  NULL); }
 void plugin_notify_shutdown(void)                { fire_notification(NPPN_SHUTDOWN,        NULL); }
 
+/* GAP-157d — macOS unloads every plugin right after NPPN_SHUTDOWN
+ * (PluginInfo dtor dlclose, NppPluginManager.mm:88-90/525-527); Linux
+ * never dlclose'd, so plugin destructors/atexit never ran. The table is
+ * emptied FIRST so a stray late dispatch cannot reach a dying .so. */
+void plugin_unload_all(void)
+{
+    int n = s_n_plugins;
+    s_n_plugins = 0;
+    for (int i = 0; i < n; i++) {
+        if (s_plugins[i].dl_handle)
+            dlclose(s_plugins[i].dl_handle);
+        s_plugins[i].dl_handle = NULL;
+        s_plugins[i].funcs     = NULL;
+        s_plugins[i].n_funcs   = 0;
+    }
+}
+
 /* Track plugin panel registrations — stub list for now; G21 hooks them in. */
 typedef struct {
     void      *panel_widget;   /* plugin-owned GtkWidget */
@@ -366,13 +434,41 @@ typedef struct {
     char      *module;
     int        cmd_index;
     char      *cmd_name;
+    /* GAP-185 — NPPM_DMMREGASDCKDLG (Windows-named registration). The
+     * tTbData uMask, kept so its DWS_DF_CONT_* hint can pick the default
+     * dock side for the panel. has_mask distinguishes "never given" from
+     * a mask of 0 (CONT_LEFT is zero). float_pending = DWS_DF_FLOATING,
+     * consumed once at the first show (macOS NppPluginManager parity).
+     * dock_name is the stable frame name derived from pszModuleName +
+     * dlgID (side/width memory survives plugin load-order changes, which
+     * the legacy plugin-panel-N name does not). */
+    unsigned int dock_mask;
+    gboolean     has_mask;
+    gboolean     float_pending;
+    char        *dock_name;
 } PluginPanel;
 static PluginPanel s_plugin_panels[32];
 static int         s_plugin_panel_count = 0;
 
+/* GAP-185 — default dock region from a registered panel's uMask, or -1
+ * when the plugin never provided one. Values match NppDockSide (0 left /
+ * 1 right / 2 bottom); CONT_TOP maps to bottom (no top dock). Mirrors
+ * macOS dockSideHintForPanelView, including the &0x7 quirk: a mask of
+ * DWS_DF_FLOATING alone reads as CONT_LEFT. */
+static int dock_side_hint_from_mask(unsigned int mask)
+{
+    switch ((mask >> 28) & 0x7) {   /* CONT_* container bits */
+        case CONT_LEFT:   return NPP_DOCK_LEFT;
+        case CONT_RIGHT:  return NPP_DOCK_RIGHT;
+        case CONT_TOP:                       /* no top dock — falls through */
+        case CONT_BOTTOM: return NPP_DOCK_BOTTOM;
+    }
+    return -1;
+}
+
 /* Indicator slots start at 9. npp_indicator_alloc skips 9 (incremental
- * search) and 19 (clickable links). Slot 20 is not reserved. Markers
- * 25..31 stay reserved for plugins per Scintilla convention. */
+ * search) and 19 (clickable links) and stops at 20. Markers 25..31 stay
+ * reserved for plugins per Scintilla convention. */
 static int s_next_indicator = NPP_INDICATOR_FIRST;
 static int s_next_marker    = 25;
 static int s_next_alloc_cmd = 11000;                /* well above CMD_ID_BASE */
@@ -440,14 +536,23 @@ long plugin_host_message(unsigned int msg, unsigned long wParam, long lParam)
     /* ── Scintilla / view ────────────────────────────────────────────── */
     case NPPM_GETCURRENTSCINTILLA: {
         NppDoc *doc = editor_current_doc();
-        /* lParam may be a `int *` to receive the view id (0 or 1); we only
-         * have view 0 right now. */
-        if (lParam) *((int *)(intptr_t)lParam) = 0;
+        /* GAP-160 — with split routing ON (macOS
+         * pluginSplitViewRouting, default), report view 1 when the
+         * focused editor IS the secondary split view; OFF forces the
+         * macOS fallback of always-main. */
+        int view = 0;
+        if (g_prefs.plugin_split_routing && doc &&
+            doc->sci == split_secondary_current_sci())
+            view = 1;
+        if (lParam) *((int *)(intptr_t)lParam) = view;
         (void)wParam;
         return doc ? (long)(intptr_t)doc->sci : 0L;
     }
-    case NPPM_GETCURRENTVIEW:
-        return 0L;
+    case NPPM_GETCURRENTVIEW: {
+        NppDoc *doc = editor_current_doc();
+        return (g_prefs.plugin_split_routing && doc &&
+                doc->sci == split_secondary_current_sci()) ? 1L : 0L;
+    }
     case NPPM_GETCURRENTBUFFERID: {
         NppDoc *doc = editor_current_doc();
         return doc ? (long)(intptr_t)doc : 0L;
@@ -749,11 +854,25 @@ long plugin_host_message(unsigned int msg, unsigned long wParam, long lParam)
         if (!p->frame) {
             extern GtkWidget *main_plugin_panel_attach(const char *,
                                                        const char *,
-                                                       GtkWidget *);
-            char name[32];
-            g_snprintf(name, sizeof name, "plugin-panel-%d", idx + 1);
+                                                       GtkWidget *, int);
+            char namebuf[32];
+            const char *name = p->dock_name;   /* GAP-185 — stable key */
+            if (!name) {
+                g_snprintf(namebuf, sizeof namebuf,
+                           "plugin-panel-%d", idx + 1);
+                name = namebuf;
+            }
+            /* GAP-185 — Windows-parity docking hint (tTbData uMask): the
+             * mask picks the DEFAULT dock side, only while the user has
+             * no remembered side for this panel (right = absent-default
+             * in panelstate — exactly the macOS _hasDockKey gate).
+             * Resolved here, applied inside the attach so the frame is
+             * packed into its host exactly once. */
+            int hint = p->has_mask ? dock_side_hint_from_mask(p->dock_mask)
+                                   : -1;
             p->frame = main_plugin_panel_attach(name, p->title,
-                                                GTK_WIDGET(p->panel_widget));
+                                                GTK_WIDGET(p->panel_widget),
+                                                hint);
             if (!p->frame) return 0;
             /* GAP-81/83 — pop-out support (the frame's detach button
              * dispatches floating_toggle on this name) + per-panel width
@@ -768,6 +887,13 @@ long plugin_host_message(unsigned int msg, unsigned long wParam, long lParam)
         p->visible = 1;
         gtk_widget_set_visible(GTK_WIDGET(p->panel_widget), TRUE);
         gtk_widget_set_visible(p->frame, TRUE);
+        /* GAP-185 — DWS_DF_FLOATING (Windows-named registration): float
+         * on the FIRST show only — afterwards the user's pop/dock
+         * choices own the state (macOS floatShowPending parity). */
+        if (p->float_pending) {
+            p->float_pending = FALSE;
+            floating_popout(panel_frame_get_name(p->frame));
+        }
         panelstate_layout_changed();   /* GAP-81 — persist open set */
         return 1;
     }
@@ -828,30 +954,26 @@ long plugin_host_message(unsigned int msg, unsigned long wParam, long lParam)
          * = const char * path to a PNG icon (both light+dark sets are
          * the plugin's concern on this platform). */
         {
-            /* GAP-88g — when dark mode is active, prefer a sibling
-             * "<stem>_dark.png" if the plugin shipped one (macOS
-             * resolves toolbar_dark.png itself). Resolved at add time;
-             * theme switches don't live-swap plugin icons (documented
-             * host limitation). */
+            /* GAP-157g (supersedes the GAP-88g add-time resolve) — hand
+             * the RAW hint plus the owning plugin's directory to the
+             * toolbar; it resolves macOS's lookup order (hint_dark →
+             * hint → toolbar_dark.png → toolbar.png, probed in the
+             * plugin root then resources/, MWC:2808-2853) and can
+             * re-resolve live on a theme flip. */
             const char *icon = (const char *)(intptr_t)lParam;
-            extern void toolbar_add_plugin_button(const char *, int,
-                                                  const char *);
-            extern ThemeMode theme_mode_from_prefs(void);
-            gchar *dark = NULL;
-            if (icon && theme_mode_from_prefs() == THEME_DARK) {
-                const char *dot = strrchr(icon, '.');
-                if (dot && dot > icon) {
-                    dark = g_strdup_printf("%.*s_dark%s",
-                                           (int)(dot - icon), icon, dot);
-                    if (!g_file_test(dark, G_FILE_TEST_IS_REGULAR)) {
-                        g_free(dark);
-                        dark = NULL;
+            const char *dir  = NULL;
+            for (int i = 0; i < s_n_plugins && !dir; i++)
+                for (int f = 0; f < s_plugins[i].n_funcs; f++)
+                    if (s_plugins[i].funcs[f].pFunc &&
+                        s_plugins[i].funcs[f].cmdID == (int)wParam) {
+                        dir = s_plugins[i].dir;
+                        break;
                     }
-                }
-            }
-            toolbar_add_plugin_button(dark ? dark : icon, (int)wParam,
+            extern void toolbar_add_plugin_button(const char *,
+                                                  const char *, int,
+                                                  const char *);
+            toolbar_add_plugin_button(dir, icon, (int)wParam,
                                       plugin_cmd_name_by_id((int)wParam));
-            g_free(dark);
             return 1;
         }
     case NPPM_DARKMODESUBCLASSANDTHEME:
@@ -876,13 +998,13 @@ long plugin_host_message(unsigned int msg, unsigned long wParam, long lParam)
         return 0;
     }
     case NPPM_RELOADFILE: {
+        /* GAP-190 — Windows contract: BOOL NPPM_RELOADFILE(BOOL
+         * withAlert, TCHAR *path). Any open doc matching the path
+         * reloads (not just the current one); withAlert shows the
+         * reload confirmation only when that doc has unsaved changes,
+         * otherwise the reload is silent and unconditional. */
         const char *path = (const char *)(intptr_t)lParam;
-        NppDoc *d = editor_current_doc();
-        if (d && d->filepath && path && strcmp(d->filepath, path) == 0) {
-            editor_reload_current();
-            return 1;
-        }
-        return 0;
+        return editor_plugin_reload_file(path, wParam != 0) ? 1 : 0;
     }
     case NPPM_RELOADBUFFERID: {
         NppDoc *d = (NppDoc *)(intptr_t)wParam;
@@ -991,8 +1113,22 @@ long plugin_host_message(unsigned int msg, unsigned long wParam, long lParam)
         /* Synonym for MENUCOMMAND. */
         return plugin_host_message(NPPM_MENUCOMMAND, wParam, lParam);
 
-    case NPPM_GETBUFFERLANGTYPE:
-        return plugin_host_message(NPPM_GETCURRENTLANGTYPE, wParam, lParam);
+    case NPPM_GETBUFFERLANGTYPE: {
+        /* GAP-157a — Windows contract: int(UINT_PTR bufferID); -1 for
+         * an invalid id (macOS NppPluginManager.mm:1382-1398). Was an
+         * alias of GETCURRENTLANGTYPE that ignored the bufferID, so
+         * plugins asking about a BACKGROUND buffer (LuaScript, NppMCP)
+         * got the active buffer's language. Resolution mirrors macOS:
+         * built-in table, then loaded-UDL name → L_USER, else L_TEXT. */
+        NppDoc *d = validate_buffer_id((void *)(intptr_t)wParam);
+        if (!d || !d->sci) return -1;
+        const char *lang = g_object_get_data(G_OBJECT(d->sci), "npp-lang");
+        if (!lang) lang = "";
+        int found = langtype_from_key(lang);
+        if (found == 0 && lang[0] && udl_find_by_name(lang) >= 0)
+            return 15;   /* L_USER */
+        return found;
+    }
     case NPPM_SETBUFFERLANGTYPE: {
         /* GAP-88f (Windows: BOOL(bufferID, langType); macOS parity):
          * 0 = plain text; unmapped ids / L_USER refused like Windows
@@ -1052,8 +1188,21 @@ long plugin_host_message(unsigned int msg, unsigned long wParam, long lParam)
     /* UI visibility queries / setters — all stub-OK */
     case NPPM_HIDETABBAR:        return 1;
     case NPPM_ISTABBARHIDDEN:    return 0;
-    case NPPM_HIDETOOLBAR:       return 1;
-    case NPPM_ISTOOLBARHIDDEN:   return 0;
+    /* GAP-170 — toolbar visibility (macOS 5c876f1). Backed by
+     * g_prefs.show_toolbar — the same pref Preferences ▸ Toolbar ▸ Hide
+     * drives, so plugin and user changes stay in sync and persist.
+     * Returns the OLD visible state, matching NppBigSwitch. */
+    case NPPM_HIDETOOLBAR: {
+        gboolean was_visible = g_prefs.show_toolbar;
+        gboolean hide = (lParam != 0);
+        if (hide == was_visible) {          /* state actually changes */
+            g_prefs.show_toolbar = !hide;
+            main_chrome_update();
+            prefs_save();
+        }
+        return was_visible;
+    }
+    case NPPM_ISTOOLBARHIDDEN:   return !g_prefs.show_toolbar;
     case NPPM_HIDESTATUSBAR:     return 1;
     case NPPM_ISSTATUSBARHIDDEN: return 0;
     /* Plugin-writable status-bar text. macOS b5b73b2 gives plugins one
@@ -1305,14 +1454,78 @@ long plugin_host_message(unsigned int msg, unsigned long wParam, long lParam)
         return 1;
     }
 
-    /* DMM panel verbs that don't take a registered panel ptr — these are
-     * the deprecated macOS aliases. They forward to the registered-panel
-     * variants we already implement above. */
-    case NPPM_DMMSHOW:            return plugin_host_message(NPPM_DMM_SHOWPANEL,   wParam, lParam);
-    case NPPM_DMMHIDE:            return plugin_host_message(NPPM_DMM_HIDEPANEL,   wParam, lParam);
-    case NPPM_DMMUPDATEDISPINFO:  return 1;  /* refresh request — no-op */
+    /* ── Windows-named docking surface (GAP-185, macOS ef91925) ────────
+     * Purely additive: no in-tree Linux plugin ever sent these (they were
+     * dead forwards); the NPPM_DMM_*PANEL surface is untouched. */
+    case NPPM_DMMREGASDCKDLG: {
+        /* wParam 0, lParam = tTbData* — may live on the caller's stack
+         * (like SETPANELINFO), so everything is copied out here. Composes
+         * the two Linux primitives (REGISTERPANEL + SETPANELINFO) and
+         * stores the docking-mask hint. */
+        (void)wParam;
+        const tTbData *d = (const tTbData *)(intptr_t)lParam;
+        if (!d || !d->hClient || !GTK_IS_WIDGET(d->hClient)) return 0;
+        int idx = -1;   /* idempotency: same client widget → same handle */
+        for (int i = 0; i < s_plugin_panel_count; i++)
+            if (s_plugin_panels[i].panel_widget == d->hClient) {
+                idx = i;
+                break;
+            }
+        if (idx < 0) {
+            long h = plugin_host_message(NPPM_DMM_REGISTERPANEL,
+                                         (unsigned long)(uintptr_t)d->pszName,
+                                         (long)(intptr_t)d->hClient);
+            if (h <= 0) return 0;
+            idx = (int)h - 1;
+        }
+        PluginPanel *p = &s_plugin_panels[idx];
+        p->dock_mask     = d->uMask;
+        p->has_mask      = TRUE;
+        p->float_pending = (d->uMask & DWS_DF_FLOATING) != 0;
+        if (d->pszModuleName && d->pszModuleName[0]) {
+            NppPanelInfo info = { d->pszModuleName, d->dlgID };
+            plugin_host_message(NPPM_DMM_SETPANELINFO,
+                                (unsigned long)(idx + 1),
+                                (long)(intptr_t)&info);
+            if (!p->dock_name && !p->frame) {
+                /* Stable frame name — module + dlgID identify the panel
+                 * across sessions and plugin load order (the legacy
+                 * plugin-panel-N key does not). Sanitised: panelstate
+                 * tokens are space-separated name=side pairs. */
+                char *nm = g_strdup_printf("dmm-%s-%d",
+                                           d->pszModuleName, d->dlgID);
+                for (char *c = nm; *c; c++)
+                    if (*c == ' ' || *c == '=') *c = '-';
+                p->dock_name = nm;
+            }
+        }
+        return idx + 1;
+    }
+    case NPPM_DMMSHOW:
+    case NPPM_DMMHIDE:
+    case NPPM_DMMUPDATEDISPINFO: {
+        /* Keyed by the client widget, as Windows keys by HWND (wParam 0,
+         * lParam = the registered GtkWidget*). Back-compat: when lParam
+         * matches no registered widget, a nonzero wParam is honoured as
+         * a NPPM_DMM_REGISTERPANEL handle — the pre-1.1.1 forwarding
+         * shape keeps working for out-of-tree callers. */
+        void *target = (void *)(intptr_t)lParam;
+        long handle = 0;
+        for (int i = 0; i < s_plugin_panel_count; i++)
+            if (target && s_plugin_panels[i].panel_widget == target) {
+                handle = i + 1;
+                break;
+            }
+        if (!handle && wParam >= 1 && (int)wParam <= s_plugin_panel_count)
+            handle = (long)wParam;
+        if (!handle) return 0;
+        if (msg == NPPM_DMMSHOW)
+            return plugin_host_message(NPPM_DMM_SHOWPANEL, handle, 0);
+        if (msg == NPPM_DMMHIDE)
+            return plugin_host_message(NPPM_DMM_HIDEPANEL, handle, 0);
+        return 1;   /* NPPM_DMMUPDATEDISPINFO — accepted, currently a no-op */
+    }
     case NPPM_DMMVIEWOTHERTAB:    return 1;  /* multi-view stub */
-    case NPPM_DMMREGASDCKDLG:     return plugin_host_message(NPPM_DMM_REGISTERPANEL, wParam, lParam);
     case NPPM_DMMGETPLUGINHWNDBYNAME: {
         /* Stub: returning 0 means "no panel registered under that name".
          * The panel-by-name lookup helper isn't exposed yet. */
@@ -1391,13 +1604,29 @@ long plugin_host_message(unsigned int msg, unsigned long wParam, long lParam)
 /* A panel is "open" when its frame is visible in the dock or the frame
  * is popped out. p->visible is unreliable (the frame's × close hides
  * the wrapper without informing us) — trust the widget tree. */
+/* The floating-registry name for a panel: the name its frame was
+ * registered under — GAP-185 dmm-<module>-<dlgID> for Windows-named
+ * registrations, plugin-panel-N otherwise. `buf` backs the legacy
+ * fallback only. */
+static const char *panel_registry_name(int idx, char *buf, size_t n)
+{
+    PluginPanel *p = &s_plugin_panels[idx];
+    if (p->frame) {
+        const char *nm = panel_frame_get_name(p->frame);
+        if (nm) return nm;
+    }
+    if (p->dock_name) return p->dock_name;
+    g_snprintf(buf, n, "plugin-panel-%d", idx + 1);
+    return buf;
+}
+
 static gboolean panel_is_open_idx(int idx)
 {
     PluginPanel *p = &s_plugin_panels[idx];
     if (!p->frame) return FALSE;
-    char name[32];
-    g_snprintf(name, sizeof name, "plugin-panel-%d", idx + 1);
-    if (floating_is_floating(name)) return TRUE;
+    char nbuf[32];
+    if (floating_is_floating(panel_registry_name(idx, nbuf, sizeof nbuf)))
+        return TRUE;
     return gtk_widget_get_visible(p->frame);
 }
 
@@ -1407,8 +1636,8 @@ char *plugin_panels_save_tokens(void)
     for (int i = 0; i < s_plugin_panel_count; i++) {
         PluginPanel *p = &s_plugin_panels[i];
         if (!p->module || !panel_is_open_idx(i)) continue;   /* undeclared → not saved */
-        char name[32];
-        g_snprintf(name, sizeof name, "plugin-panel-%d", i + 1);
+        char nbuf[32];
+        const char *name = panel_registry_name(i, nbuf, sizeof nbuf);
         /* Float geometry+pin ride inside the token: the floating registry
          * keys plugin panels by load-order-dependent plugin-panel-N, so
          * the stable FloatingPanels group can't carry them. */
@@ -1480,6 +1709,9 @@ void plugin_panel_restore(const char *module, int cmd_index,
 
     /* Tier 3 — last resort when the declared command no longer
      * resolves: a direct host-side show of the registered panel. */
+    if (g_getenv("NPP_PANEL_DEBUG"))
+        g_message("[panel] restore %s/%s replayed=%d idx=%d",
+                  module, title, replayed, idx);
     if (!replayed) {
         if (idx < 0) return;                 /* nothing to show */
         plugin_host_message(NPPM_DMM_SHOWPANEL,
@@ -1493,8 +1725,8 @@ void plugin_panel_restore(const char *module, int cmd_index,
      * pop-out use the remembered geometry. */
     idx = panel_find_by_identity(module, title);
     if (idx >= 0 && s_plugin_panels[idx].frame) {
-        char name[32];
-        g_snprintf(name, sizeof name, "plugin-panel-%d", idx + 1);
+        char nbuf[32];
+        const char *name = panel_registry_name(idx, nbuf, sizeof nbuf);
         if (float_w > 0 && float_h > 0)
             floating_set_state(name, float_w, float_h, float_pinned);
         if (popped && !floating_is_floating(name)) floating_popout(name);

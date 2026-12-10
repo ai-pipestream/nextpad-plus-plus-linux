@@ -1,5 +1,7 @@
 #include "prefs.h"
+#include "theme.h"
 #include "toolbar.h"
+#include "fileassoc.h"
 #include "gtk_compat.h"
 #include "branding.h"
 #include "backup.h"
@@ -10,6 +12,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdbool.h>   /* gNppUseBoostRegex is a C++ `extern "C" bool` */
+#include <glib/gstdio.h>
 
 /* ------------------------------------------------------------------ */
 /* EOL enum translation                                                */
@@ -117,6 +120,8 @@ NppPrefs g_prefs = {
     .caret_blink_rate        = 500,     /* Q-align: macOS default */
     .scroll_beyond_last_line = FALSE,
     .word_wrap               = FALSE,
+    .show_indent_guides      = TRUE,
+    .cjk_wrap                = TRUE,    /* GAP-119 (macOS default ON) */
     .ai_parens               = FALSE,
     .ai_brackets             = FALSE,
     .ai_braces               = FALSE,
@@ -124,6 +129,7 @@ NppPrefs g_prefs = {
     .ai_dquotes              = FALSE,
     .ai_html                 = FALSE,
     .smart_highlight         = TRUE,
+    .funclist_use_xml        = TRUE,    /* macOS default — kPrefFuncListUseXML=YES */
     .smart_hilite_case       = FALSE,
     .smart_hilite_word       = FALSE,   /* Q-align: macOS default */
     .virtual_space           = FALSE,
@@ -153,6 +159,7 @@ NppPrefs g_prefs = {
     .show_status_bar         = TRUE,
     .copy_line_no_selection  = TRUE,
     .toolbar_icon_scale      = 3,    /* 100 % — matches macOS default */
+    .show_toolbar            = TRUE, /* GAP-170 — Toolbar ▸ Hide off */
     .remember_session        = TRUE,
     .keep_absent_session     = FALSE,
     .panel_keep_state        = TRUE,
@@ -202,11 +209,15 @@ NppPrefs g_prefs = {
     .tab_max_label_width     = 200,
     .hide_tab_bar            = FALSE,
     .line_spacing10          = 10,
+    .scroll_wheel_gain       = 1,
+    .plugin_split_routing    = TRUE,
     .doclist_show_ext        = TRUE,
     .doclist_show_path       = TRUE,
     /* Backup */
     .backup_enabled          = TRUE,
     .backup_interval_secs    = 60,
+    .sr_word_wrap            = FALSE,
+    .sr_purge                = FALSE,
 };
 
 /* ------------------------------------------------------------------ */
@@ -263,6 +274,34 @@ typedef struct {
     char     group[64];   /* name="..." of currently-open <GUIConfig> */
     GString *text;        /* accumulated text content of the element */
 } ParseState;
+
+/* GAP-141 — Find-window search histories (macOS kHistory* arrays). */
+static GPtrArray *s_hist[PREFS_HIST_N];
+
+GPtrArray *prefs_history(PrefsHistKind kind)
+{
+    if (kind < 0 || kind >= PREFS_HIST_N) kind = PREFS_HIST_FIND;
+    if (!s_hist[kind])
+        s_hist[kind] = g_ptr_array_new_with_free_func(g_free);
+    return s_hist[kind];
+}
+
+void prefs_history_add(PrefsHistKind kind, const char *text)
+{
+    if (!text || !*text) return;
+    GPtrArray *h = prefs_history(kind);
+    /* Dedupe (case-sensitive, like NSArray removeObject:), prepend,
+     * cap at 20 — macOS _addToHistory verbatim. */
+    for (guint i = 0; i < h->len; i++) {
+        if (strcmp((const char *)g_ptr_array_index(h, i), text) == 0) {
+            g_ptr_array_remove_index(h, i);
+            break;
+        }
+    }
+    g_ptr_array_insert(h, 0, g_strdup(text));
+    while (h->len > 20) g_ptr_array_remove_index(h, h->len - 1);
+    prefs_save();
+}
 
 static void apply_attr(const char *group, const char *attr, const char *val)
 {
@@ -327,6 +366,25 @@ static void apply_attr(const char *group, const char *attr, const char *val)
         if      (!strcmp(attr, "matchCase"))          g_prefs.smart_hilite_case      = is_yes(val);
         else if (!strcmp(attr, "wholeWordOnly"))      g_prefs.smart_hilite_word      = is_yes(val);
     }
+    else if (!strncmp(group, "FindHistory", 11)) {   /* GAP-141 */
+        /* Attrs are e0..e19 in newest-first order; GMarkup delivers them
+         * in document order, so a plain append reconstructs the list. */
+        static const char *kinds[PREFS_HIST_N] =
+            { "Find", "Replace", "Filter", "Dir" };
+        if (attr[0] == 'e') {
+            for (int k = 0; k < PREFS_HIST_N; k++) {
+                if (!strcmp(group + 11, kinds[k])) {
+                    GPtrArray *h = prefs_history((PrefsHistKind)k);
+                    if (h->len < 20) g_ptr_array_add(h, g_strdup(val));
+                    break;
+                }
+            }
+        }
+    }
+    else if (!strcmp(group, "SearchResults")) {   /* GAP-143 */
+        if      (!strcmp(attr, "wordWrap"))  g_prefs.sr_word_wrap = is_yes(val);
+        else if (!strcmp(attr, "purge"))     g_prefs.sr_purge     = is_yes(val);
+    }
     else if (!strcmp(group, "Searching")) {
         if      (!strcmp(attr, "monospacedFontFindDlg"))         g_prefs.mono_font_find         = is_yes(val);
         else if (!strcmp(attr, "fillFindFieldWithSelected"))     g_prefs.fill_find_with_selection = is_yes(val);
@@ -389,8 +447,19 @@ static void apply_attr(const char *group, const char *attr, const char *val)
         else if (!strcmp(attr, "disableTextDragDrop"))g_prefs.disable_text_drag_drop = is_yes(val);
         else if (!strcmp(attr, "spellCheck"))         g_prefs.spell_check            = is_yes(val);
         else if (!strcmp(attr, "panelKeepState"))     g_prefs.panel_keep_state       = is_yes(val);
+        else if (!strcmp(attr, "funcListUseXML"))     g_prefs.funclist_use_xml       = is_yes(val);
         else if (!strcmp(attr, "fileStatusAutoDetection"))  g_prefs.file_auto_detect     = is_yes(val);
         else if (!strcmp(attr, "fileStatusUpdateSilently")) g_prefs.file_update_silently = is_yes(val);
+        else if (!strcmp(attr, "pluginSplitViewRouting"))
+            g_prefs.plugin_split_routing = is_yes(val);
+        else if (!strcmp(attr, "scrollSpeedGain")) {
+            /* GAP-159 — macOS kPrefScrollSpeedGain ("3" for 3x). Only
+             * the six offered gains are accepted. */
+            int gv = atoi(val);
+            g_prefs.scroll_wheel_gain =
+                (gv == 2 || gv == 3 || gv == 5 || gv == 8 || gv == 10)
+                    ? gv : 1;
+        }
     }
     else if (!strcmp(group, "NewDocDefaultSettings")) {
         if      (!strcmp(attr, "format"))             g_prefs.default_eol            = mac_eol_to_sc(atoi(val));
@@ -415,7 +484,12 @@ static void apply_attr(const char *group, const char *attr, const char *val)
         else if (!strcmp(attr, "bookMarkMargin"))     g_prefs.show_bookmark_margin   = is_show(val);
         else if (!strcmp(attr, "folderMarkStyle"))    g_prefs.fold_style             = fold_str_to_int(val);
         else if (!strcmp(attr, "virtualSpace"))       g_prefs.virtual_space          = is_yes(val);
+        /* GAP-165 — Notepad++'s own attribute names (Wrap / indentGuideLine)
+         * so a config.xml stays readable across the ports. */
+        else if (!strcmp(attr, "Wrap"))               g_prefs.word_wrap              = is_yes(val);
+        else if (!strcmp(attr, "indentGuideLine"))    g_prefs.show_indent_guides     = is_show(val);
         else if (!strcmp(attr, "scrollBeyondLastLine"))g_prefs.scroll_beyond_last_line = is_yes(val);
+        else if (!strcmp(attr, "cjkFriendlyWrap"))    g_prefs.cjk_wrap               = is_yes(val);
         else if (!strcmp(attr, "rightClickKeepsSelection")) g_prefs.right_click_keeps_sel = is_yes(val);
         else if (!strcmp(attr, "lineCopyCutWithoutSelection")) g_prefs.copy_line_no_selection = is_yes(val);
         else if (!strcmp(attr, "currentLineIndicator"))g_prefs.highlight_current_line= (atoi(val) != 0);
@@ -427,6 +501,18 @@ static void apply_attr(const char *group, const char *attr, const char *val)
         else if (!strcmp(attr, "paddingLeft"))        g_prefs.padding_left           = atoi(val);
         else if (!strcmp(attr, "paddingRight"))       g_prefs.padding_right          = atoi(val);
         else if (!strcmp(attr, "edgeMultiColumnPos")) g_prefs.edge_column            = (*val) ? atoi(val) : 0;
+        else if (!strcmp(attr, "lineHeightMultiplier")) {
+            /* GAP-161 — the macOS schema for line spacing (MWC:507:
+             * lineHeightMultiplier="1.2"). Written by both ports now;
+             * the legacy Linux <LineSpacing value="12"> group is still
+             * read for old configs (last parsed wins — both are kept in
+             * sync by the writer, so order never matters). */
+            double m = g_ascii_strtod(val, NULL);
+            if (m > 0) {
+                int v10 = (int)(m * 10.0 + 0.5);
+                if (v10 >= 10 && v10 <= 15) g_prefs.line_spacing10 = v10;
+            }
+        }
         else if (!strcmp(attr, "isEdgeBgMode")) {
             /* Final edge_mode decided in finalise step — store bg flag for now. */
             if (is_yes(val)) g_prefs.edge_mode = EDGE_BACKGROUND;
@@ -466,6 +552,7 @@ static void apply_attr(const char *group, const char *attr, const char *val)
     }
     else if (!strcmp(group, "NppToolbar")) {
         if      (!strcmp(attr, "iconSetSize"))        g_prefs.toolbar_icon_scale     = atoi(val);
+        else if (!strcmp(attr, "hide"))               g_prefs.show_toolbar           = !is_yes(val);   /* GAP-170 */
     }
     else if (!strcmp(group, "SearchEngine")) {
         if      (!strcmp(attr, "url")) {
@@ -481,6 +568,18 @@ static void apply_attr(const char *group, const char *attr, const char *val)
     }
     else if (!strcmp(group, "UpdateAutoCheck")) {          /* GAP-107 */
         if (!strcmp(attr, "name2")) g_prefs.auto_check_updates = is_show(val);
+    }
+    else if (!strcmp(group, "FileAssoc")) {                /* GAP-128 */
+        if (!strcmp(attr, "customExts")) {
+            strncpy(g_prefs.fileassoc_custom_exts, val,
+                    sizeof(g_prefs.fileassoc_custom_exts) - 1);
+            g_prefs.fileassoc_custom_exts[sizeof(g_prefs.fileassoc_custom_exts) - 1] = '\0';
+        }
+        else if (!strcmp(attr, "prevHandlers")) {
+            strncpy(g_prefs.fileassoc_prev, val,
+                    sizeof(g_prefs.fileassoc_prev) - 1);
+            g_prefs.fileassoc_prev[sizeof(g_prefs.fileassoc_prev) - 1] = '\0';
+        }
     }
 }
 
@@ -502,6 +601,10 @@ static void apply_text(const char *group, const char *text) {
         g_strlcpy(g_prefs.open_side_panels, t,
                   sizeof(g_prefs.open_side_panels));
     }
+    else if (!strcmp(group, "PanelZoom")) {
+        /* GAP-162 — macOS persists PanelZoom_<Name> per panel. */
+        g_strlcpy(g_prefs.panel_zoom, t, sizeof(g_prefs.panel_zoom));
+    }
     else if (!strcmp(group, "SidePanelWidths")) {
         g_strlcpy(g_prefs.side_panel_widths, t,
                   sizeof(g_prefs.side_panel_widths));
@@ -509,6 +612,14 @@ static void apply_text(const char *group, const char *text) {
     else if (!strcmp(group, "FloatingPanels")) {
         g_strlcpy(g_prefs.floating_panels, t,
                   sizeof(g_prefs.floating_panels));
+    }
+    else if (!strcmp(group, "PanelDockSides")) {           /* GAP-123 */
+        g_strlcpy(g_prefs.panel_dock_sides, t,
+                  sizeof(g_prefs.panel_dock_sides));
+    }
+    else if (!strcmp(group, "PanelDockHeights")) {         /* GAP-184 */
+        g_strlcpy(g_prefs.panel_dock_heights, t,
+                  sizeof(g_prefs.panel_dock_heights));
     }
     else if (!strcmp(group, "NewDocDefaultLanguage")) {
         strncpy(g_prefs.default_language, t, sizeof(g_prefs.default_language) - 1);
@@ -789,6 +900,30 @@ g_prefs.tab_max_label_width,
         b2yn(g_prefs.use_boost_regex),
         g_prefs.in_sel_threshold);
 
+    /* Search Results panel toggles (GAP-143). */
+    g_string_append_printf(b,
+        "        <GUIConfig name=\"SearchResults\" wordWrap=\"%s\" purge=\"%s\" />\n",
+        b2yn(g_prefs.sr_word_wrap), b2yn(g_prefs.sr_purge));
+
+    /* Find-window search histories (GAP-141). Skipped when empty. */
+    {
+        static const char *kinds[PREFS_HIST_N] =
+            { "Find", "Replace", "Filter", "Dir" };
+        for (int k = 0; k < PREFS_HIST_N; k++) {
+            GPtrArray *h = s_hist[k];
+            if (!h || h->len == 0) continue;
+            g_string_append_printf(b,
+                "        <GUIConfig name=\"FindHistory%s\"", kinds[k]);
+            for (guint i = 0; i < h->len; i++) {
+                gchar *esc = g_markup_escape_text(
+                    (const char *)g_ptr_array_index(h, i), -1);
+                g_string_append_printf(b, " e%u=\"%s\"", i, esc);
+                g_free(esc);
+            }
+            g_string_append(b, " />\n");
+        }
+    }
+
     /* DarkMode + theme preset. Omit theme attr when at the default to
      * keep our output byte-compatible with macOS for the common case. */
     if (g_prefs.theme_preset[0] && strcmp(g_prefs.theme_preset, "Default") != 0) {
@@ -814,14 +949,18 @@ g_prefs.tab_max_label_width,
         g_free(lang_esc);
     }
 
-    /* MISC */
+    /* MISC — funcListUseXML is a REAL pref now (GAP-135); it used to be
+     * written as a hardcoded "yes" with no engine behind it. */
     g_string_append_printf(b,
         "        <GUIConfig name=\"MISC\" muteSounds=\"%s\" disableTextDragDrop=\"%s\" "
-        "spellCheck=\"%s\" panelKeepState=\"%s\" funcListUseXML=\"yes\" "
-        "fileStatusAutoDetection=\"%s\" fileStatusUpdateSilently=\"%s\" />\n",
+        "spellCheck=\"%s\" panelKeepState=\"%s\" funcListUseXML=\"%s\" "
+        "fileStatusAutoDetection=\"%s\" fileStatusUpdateSilently=\"%s\" "
+        "scrollSpeedGain=\"%d\" pluginSplitViewRouting=\"%s\" />\n",
         b2yn(g_prefs.mute_sounds), b2yn(g_prefs.disable_text_drag_drop),
         b2yn(g_prefs.spell_check), b2yn(g_prefs.panel_keep_state),
-        b2yn(g_prefs.file_auto_detect), b2yn(g_prefs.file_update_silently));
+        b2yn(g_prefs.funclist_use_xml),
+        b2yn(g_prefs.file_auto_detect), b2yn(g_prefs.file_update_silently),
+        g_prefs.scroll_wheel_gain, b2yn(g_prefs.plugin_split_routing));
 
     /* GAP-82/83 — panel persistence (panelstate.c formats; plain
      * [a-z0-9=x: ] tokens, no XML escaping needed). */
@@ -829,14 +968,26 @@ g_prefs.tab_max_label_width,
         "        <GUIConfig name=\"OpenSidePanels\">%s</GUIConfig>\n",
         g_prefs.open_side_panels);
     g_string_append_printf(b,
+        "        <GUIConfig name=\"PanelZoom\">%s</GUIConfig>\n",
+        g_prefs.panel_zoom);
+    g_string_append_printf(b,
         "        <GUIConfig name=\"SidePanelWidths\">%s</GUIConfig>\n",
         g_prefs.side_panel_widths);
     g_string_append_printf(b,
         "        <GUIConfig name=\"FloatingPanels\">%s</GUIConfig>\n",
         g_prefs.floating_panels);
+    g_string_append_printf(b,
+        "        <GUIConfig name=\"PanelDockSides\">%s</GUIConfig>\n",
+        g_prefs.panel_dock_sides);
+    g_string_append_printf(b,
+        "        <GUIConfig name=\"PanelDockHeights\">%s</GUIConfig>\n",
+        g_prefs.panel_dock_heights);
 
     /* ScintillaPrimaryView */
-    char edgeCol[32], edgeModeAttr[32];
+    char edgeCol[32], edgeModeAttr[32], lineMult[16];
+    /* GAP-161 — macOS-schema line spacing ("1.2"-style, locale-safe). */
+    g_ascii_formatd(lineMult, sizeof(lineMult), "%g",
+                    g_prefs.line_spacing10 / 10.0);
     if (g_prefs.edge_mode != EDGE_NONE && g_prefs.edge_column > 0)
         g_snprintf(edgeCol, sizeof(edgeCol), "%d", g_prefs.edge_column);
     else
@@ -851,22 +1002,27 @@ g_prefs.tab_max_label_width,
         "        <GUIConfig name=\"ScintillaPrimaryView\" "
         "lineNumberMargin=\"%s\" lineNumberDynamicWidth=\"%s\" "
         "bookMarkMargin=\"%s\" folderMarkStyle=\"%s\" "
-        "virtualSpace=\"%s\" scrollBeyondLastLine=\"%s\" "
+        "virtualSpace=\"%s\" scrollBeyondLastLine=\"%s\" cjkFriendlyWrap=\"%s\" "
+        "Wrap=\"%s\" indentGuideLine=\"%s\" "
         "rightClickKeepsSelection=\"%s\" lineCopyCutWithoutSelection=\"%s\" "
         "currentLineIndicator=\"%s\" "
         "whiteSpaceShow=\"%s\" eolShow=\"%s\" eolMode=\"%d\" "
         "zoom=\"%d\" smoothFont=\"%d\" paddingLeft=\"%d\" paddingRight=\"%d\" "
-        "edgeMultiColumnPos=\"%s\" isEdgeBgMode=\"%s\"%s />\n",
+        "edgeMultiColumnPos=\"%s\" isEdgeBgMode=\"%s\" "
+        "lineHeightMultiplier=\"%s\"%s />\n",
         b2sh(g_prefs.show_line_numbers), b2yn(g_prefs.line_num_dyn_width),
         b2sh(g_prefs.show_bookmark_margin), fold_int_to_str(g_prefs.fold_style),
         b2yn(g_prefs.virtual_space), b2yn(g_prefs.scroll_beyond_last_line),
+        b2yn(g_prefs.cjk_wrap),
+        b2yn(g_prefs.word_wrap), b2sh(g_prefs.show_indent_guides),
         b2yn(g_prefs.right_click_keeps_sel), b2yn(g_prefs.copy_line_no_selection),
         g_prefs.highlight_current_line ? "1" : "0",
         b2sh(g_prefs.show_whitespace), b2sh(g_prefs.show_eol),
         sc_eol_to_mac(g_prefs.default_eol),
         g_prefs.zoom_level,
         g_prefs.font_quality, g_prefs.padding_left, g_prefs.padding_right,
-        edgeCol, b2yn(g_prefs.edge_mode == EDGE_BACKGROUND), edgeModeAttr);
+        edgeCol, b2yn(g_prefs.edge_mode == EDGE_BACKGROUND),
+        lineMult, edgeModeAttr);
 
     /* Linux-only additions — namespaced so a future macOS merge can pick
      * them up without colliding with existing macOS GUIConfig groups. */
@@ -895,8 +1051,8 @@ g_prefs.tab_max_label_width,
         b2yn(g_prefs.large_file_allow_url_click));
 
     g_string_append_printf(b,
-        "        <GUIConfig name=\"NppToolbar\" iconSetSize=\"%d\" />\n",
-        g_prefs.toolbar_icon_scale);
+        "        <GUIConfig name=\"NppToolbar\" iconSetSize=\"%d\" hide=\"%s\" />\n",
+        g_prefs.toolbar_icon_scale, b2yn(!g_prefs.show_toolbar));   /* GAP-170 */
 
     gchar *se_esc = g_markup_escape_text(g_prefs.search_engine_url, -1);
     g_string_append_printf(b,
@@ -910,6 +1066,16 @@ g_prefs.tab_max_label_width,
     g_string_append_printf(b,
         "        <GUIConfig name=\"UpdateAutoCheck\" name2=\"%s\" />\n",
         b2sh(g_prefs.auto_check_updates));
+    /* GAP-128 — File Association customize list + previous handlers. */
+    {
+        gchar *ce = g_markup_escape_text(g_prefs.fileassoc_custom_exts, -1);
+        gchar *ph = g_markup_escape_text(g_prefs.fileassoc_prev, -1);
+        g_string_append_printf(b,
+            "        <GUIConfig name=\"FileAssoc\" customExts=\"%s\" prevHandlers=\"%s\" />\n",
+            ce, ph);
+        g_free(ce);
+        g_free(ph);
+    }
 
     /* GAP-53 — Find window transparency. */
     g_string_append_printf(b,
@@ -990,11 +1156,15 @@ void editor_tabstrip_sync(void);   /* GAP-37 */
 void main_refresh_title(void);
 void statusbar_set_visible(gboolean v);   /* defined in statusbar.c */
 void toolbar_apply_icon_scale(int scale); /* may be stubbed */
+void toolbar_refresh_icon_sizes(void);    /* may be stubbed */
+void main_chrome_update(void);            /* GAP-170 — main.c chrome_update */
 
 /* Weak/optional hooks — provide stubs so the .c builds even when the
  * matching subsystem is not linked yet. */
 __attribute__((weak)) void statusbar_set_visible(gboolean v)   { (void)v; }
 __attribute__((weak)) void toolbar_apply_icon_scale(int scale) { (void)scale; }
+__attribute__((weak)) void toolbar_refresh_icon_sizes(void)    {}
+__attribute__((weak)) void main_chrome_update(void)            {}
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -1002,13 +1172,25 @@ __attribute__((weak)) void toolbar_apply_icon_scale(int scale) { (void)scale; }
 
 static GtkWidget *row(GtkWidget *grid, int r, const char *label, GtkWidget *widget)
 {
-    GtkWidget *lbl = gtk_label_new(label);
+    /* Every row label runs through the macOS-style translator; unknown
+     * strings pass through unchanged (identity for English). */
+    GtkWidget *lbl = gtk_label_new(i18n_translate(label));
     gtk_widget_set_halign(lbl, GTK_ALIGN_START);
     gtk_widget_set_margin_end(lbl, 12);
     gtk_grid_attach(GTK_GRID(grid), lbl, 0, r, 1, 1);
     gtk_widget_set_halign(widget, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(grid), widget, 1, r, 1, 1);
     return widget;
+}
+
+/* Translated <b>…</b> section header (markup can't be used as a
+ * translation key directly). */
+static void prefs_markup_bold(GtkLabel *l, const char *en)
+{
+    gchar *esc = g_markup_escape_text(i18n_translate(en), -1);
+    gchar *mk  = g_strdup_printf("<b>%s</b>", esc);
+    gtk_label_set_markup(l, mk);
+    g_free(mk); g_free(esc);
 }
 
 static GtkWidget *make_grid(void)
@@ -1036,7 +1218,7 @@ static GtkWidget *scroll(GtkWidget *child)
 
 static GtkWidget *make_check(GtkWidget *grid, int r, const char *label, gboolean active, GCallback cb)
 {
-    GtkWidget *c = gtk_check_button_new_with_label(label);
+    GtkWidget *c = gtk_check_button_new_with_label(i18n_translate(label));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c), active);
     gtk_grid_attach(GTK_GRID(grid), c, 0, r, 2, 1);
     if (cb) g_signal_connect(c, "toggled", cb, NULL);
@@ -1078,6 +1260,8 @@ CHK(scroll_past,       scroll_beyond_last_line,    editor_apply_prefs())
 CHK(full_path,         show_full_path_in_title,    main_refresh_title())
 CHK(copy_line,         copy_line_no_selection,     (void)0)
 CHK(word_wrap,         word_wrap,                  editor_apply_prefs())
+CHK(show_indent_guides,show_indent_guides,         editor_apply_prefs())
+CHK(cjk_wrap,          cjk_wrap,                   editor_apply_prefs())
 CHK(ac_brief,          ac_brief,                   (void)0)
 CHK(ac_ignore_numbers, ac_ignore_numbers,          (void)0)
 CHK(ai_parens,         ai_parens,                  (void)0)
@@ -1086,9 +1270,15 @@ CHK(ai_braces,         ai_braces,                  (void)0)
 CHK(ai_quotes,         ai_quotes,                  (void)0)
 CHK(ai_dquotes,        ai_dquotes,                 (void)0)
 CHK(ai_html,           ai_html,                    (void)0)
-CHK(smart_hilite,      smart_highlight,            (void)0)
-CHK(smart_case,        smart_hilite_case,          (void)0)
-CHK(smart_word,        smart_hilite_word,          (void)0)
+/* GAP-134 — apply live on every open editor (re-mark, or clear when just
+ * disabled) instead of waiting for each tab's next selection change. */
+extern void main_smarthighlight_refresh_all(void);
+/* GAP-135 — re-parse the visible Function List with the new engine. */
+extern void funclist_reparse_current(void);
+CHK(funclist_xml,      funclist_use_xml,           funclist_reparse_current())
+CHK(smart_hilite,      smart_highlight,            main_smarthighlight_refresh_all())
+CHK(smart_case,        smart_hilite_case,          main_smarthighlight_refresh_all())
+CHK(smart_word,        smart_hilite_word,          main_smarthighlight_refresh_all())
 CHK(virt_space,        virtual_space,              editor_apply_prefs())
 CHK(no_drag,           disable_text_drag_drop,     editor_apply_prefs())
 CHK(rmb_keep,          right_click_keeps_sel,      (void)0)
@@ -1115,12 +1305,77 @@ extern bool gNppUseBoostRegex;
 CHK(boost_regex,       use_boost_regex,            gNppUseBoostRegex = g_prefs.use_boost_regex)
 
 /* GAP-70 Phase 0 — appearance_style is an int (0 classic / 1 modern),
- * so the bool CHK macro doesn't fit. Restart-gated: only persisted here. */
+ * so the bool CHK macro doesn't fit. Restart-gated: persisted here,
+ * then the macOS "Restart required" alert (PreferencesWC.mm
+ * _tahoeLookToggled): Later (default, safe) / Quit Now. */
+static void modern_do_quit(void)
+{
+    GApplication *app = g_application_get_default();
+    if (app)
+        g_action_group_activate_action(G_ACTION_GROUP(app), "quit", NULL);
+}
+
+#if GTK_CHECK_VERSION(4, 10, 0)
+static void on_modern_restart_choice(GObject *src, GAsyncResult *res,
+                                     gpointer d)
+{
+    (void)d;
+    if (gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(src), res, NULL) == 1)
+        modern_do_quit();
+}
+#else
+static void on_modern_restart_response(GtkDialog *dlg, int resp, gpointer d)
+{
+    (void)d;
+    gtk_window_destroy(GTK_WINDOW(dlg));
+    if (resp == GTK_RESPONSE_ACCEPT) modern_do_quit();
+}
+#endif
+
+static void modern_restart_alert(GtkWidget *anchor, gboolean on)
+{
+    const char *title = i18n_translate("Restart required");
+    const char *body  = on
+        ? i18n_translate("The new Tahoe look will be applied after you "
+                         "restart Nextpad++.")
+        : i18n_translate("The Classic look will be restored after you "
+                         "restart Nextpad++.");
+    GtkRoot *root = gtk_widget_get_root(anchor);
+    GtkWindow *parent = GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL;
+#if GTK_CHECK_VERSION(4, 10, 0)
+    GtkAlertDialog *dlg = gtk_alert_dialog_new("%s", title);
+    gtk_alert_dialog_set_detail(dlg, body);
+    const char *btns[] = { i18n_translate("Later"),
+                           i18n_translate("Quit Now"), NULL };
+    gtk_alert_dialog_set_buttons(dlg, btns);
+    gtk_alert_dialog_set_default_button(dlg, 0);   /* Later — safe */
+    gtk_alert_dialog_set_cancel_button(dlg, 0);    /* Esc = Later   */
+    gtk_alert_dialog_choose(dlg, parent, NULL,
+                            on_modern_restart_choice, NULL);
+    g_object_unref(dlg);
+#else
+    GtkWidget *dlg = gtk_message_dialog_new(parent, GTK_DIALOG_MODAL,
+        GTK_MESSAGE_INFO, GTK_BUTTONS_NONE, "%s", title);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg),
+                                             "%s", body);
+    gtk_dialog_add_button(GTK_DIALOG(dlg), i18n_translate("Later"),
+                          GTK_RESPONSE_CANCEL);
+    gtk_dialog_add_button(GTK_DIALOG(dlg), i18n_translate("Quit Now"),
+                          GTK_RESPONSE_ACCEPT);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_CANCEL);
+    g_signal_connect(dlg, "response",
+                     G_CALLBACK(on_modern_restart_response), NULL);
+    gtk_window_present(GTK_WINDOW(dlg));
+#endif
+}
+
 static void on_modern_style(GtkToggleButton *b, gpointer d)
 {
     (void)d;
-    g_prefs.appearance_style = gtk_toggle_button_get_active(b) ? 1 : 0;
+    gboolean on = gtk_toggle_button_get_active(b);
+    g_prefs.appearance_style = on ? 1 : 0;
     prefs_save();
+    modern_restart_alert(GTK_WIDGET(b), on);
 }
 CHK(delim_doc,         delim_entire_doc,           (void)0)
 CHK(wc_default,        word_chars_use_default,     editor_apply_prefs())
@@ -1139,12 +1394,102 @@ CHK(hide_tab_bar,      hide_tab_bar,               editor_apply_prefs())
 CHK(status_visible,    show_status_bar,            statusbar_set_visible(g_prefs.show_status_bar))
 CHK(auto_check_upd,    auto_check_updates,         (void)0)   /* GAP-107 */
 
+/* GAP-158 — Indentation pane per-language override state (macOS
+ * _indentLangPopupChanged / _useDefaultValueChanged,
+ * PrefWC:1814-1939). Row 0 = [Default] (edits the globals), row 1 =
+ * Normal text (override key ""), rows 2+ = languages from main.c's
+ * kLangs table (override key = lexer key). */
+extern const char *main_lang_entry(int i, const char **key);
+static GtkWidget *s_ind_tw, *s_ind_rtabs, *s_ind_rsp, *s_ind_defchk;
+static int        s_ind_row     = 0;      /* selected dropdown row     */
+static gboolean   s_ind_loading = FALSE;  /* programmatic control fill */
+
+static const char *ind_selected_key(void)
+{
+    if (s_ind_row <= 0) return NULL;          /* [Default] */
+    if (s_ind_row == 1) return "";            /* Normal text */
+    const char *key = NULL;
+    main_lang_entry(s_ind_row - 2, &key);
+    return key;
+}
+
+static void ind_set_controls_enabled(gboolean on)
+{
+    if (s_ind_tw)    gtk_widget_set_sensitive(s_ind_tw,    on);
+    if (s_ind_rtabs) gtk_widget_set_sensitive(s_ind_rtabs, on);
+    if (s_ind_rsp)   gtk_widget_set_sensitive(s_ind_rsp,   on);
+}
+
+static void ind_load_controls(int tab_size, gboolean use_tabs)
+{
+    s_ind_loading = TRUE;
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(s_ind_tw), tab_size);
+    gtk_toggle_button_set_active(
+        GTK_TOGGLE_BUTTON(use_tabs ? s_ind_rtabs : s_ind_rsp), TRUE);
+    s_ind_loading = FALSE;
+}
+
+/* Write the CURRENT control values wherever the selection points. */
+static void ind_store_from_controls(void)
+{
+    int      tw = (int)gtk_spin_button_get_value(GTK_SPIN_BUTTON(s_ind_tw));
+    gboolean ut = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s_ind_rtabs));
+    const char *key = ind_selected_key();
+    if (!key) {                                /* [Default] → globals */
+        g_prefs.tab_width = tw;
+        g_prefs.use_tabs  = ut;
+    } else {
+        prefs_tab_override_set(key, tw, ut);
+    }
+    editor_apply_prefs();
+    prefs_save();
+}
+
 static void on_tab_width(GtkSpinButton *s, gpointer d)
-    { (void)d; g_prefs.tab_width = (int)gtk_spin_button_get_value(s); editor_apply_prefs(); prefs_save(); }
+    { (void)s; (void)d; if (!s_ind_loading) ind_store_from_controls(); }
 static void on_use_tabs(GtkToggleButton *b, gpointer d)
-    { (void)d; g_prefs.use_tabs = gtk_toggle_button_get_active(b); editor_apply_prefs(); prefs_save(); }
+    { (void)d; if (!s_ind_loading && gtk_toggle_button_get_active(b)) ind_store_from_controls(); }
 static void on_use_spaces(GtkToggleButton *b, gpointer d)
-    { (void)d; if (gtk_toggle_button_get_active(b)) { g_prefs.use_tabs = FALSE; editor_apply_prefs(); prefs_save(); } }
+    { (void)d; if (!s_ind_loading && gtk_toggle_button_get_active(b)) ind_store_from_controls(); }
+
+static void on_ind_lang_changed(GtkComboBox *c, gpointer d)
+{
+    (void)d;
+    s_ind_row = gtk_combo_box_get_active(c);
+    const char *key = ind_selected_key();
+    if (!key) {                                /* [Default] */
+        gtk_widget_set_visible(s_ind_defchk, FALSE);
+        ind_load_controls(g_prefs.tab_width, g_prefs.use_tabs);
+        ind_set_controls_enabled(TRUE);
+        return;
+    }
+    const TabOverride *o = prefs_tab_override_for(key);
+    gtk_widget_set_visible(s_ind_defchk, TRUE);
+    s_ind_loading = TRUE;
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(s_ind_defchk), o == NULL);
+    s_ind_loading = FALSE;
+    ind_load_controls(o ? o->tab_size : g_prefs.tab_width,
+                      o ? o->use_tabs : g_prefs.use_tabs);
+    ind_set_controls_enabled(o != NULL);
+}
+
+static void on_ind_use_default(GtkCheckButton *b, gpointer d)
+{
+    (void)d;
+    if (s_ind_loading) return;
+    const char *key = ind_selected_key();
+    if (!key) return;
+    if (gtk_check_button_get_active(b)) {      /* checked → clear override */
+        prefs_tab_override_clear(key);
+        ind_load_controls(g_prefs.tab_width, g_prefs.use_tabs);
+        ind_set_controls_enabled(FALSE);
+        editor_apply_prefs();
+        prefs_save();
+    } else {                                   /* unchecked → create it */
+        ind_set_controls_enabled(TRUE);
+        ind_store_from_controls();
+    }
+}
 
 static void on_ai_set(int v)                                      { g_prefs.auto_indent = v; prefs_save(); }
 static void on_ai_none(GtkToggleButton *b, gpointer d)            { (void)d; if (gtk_toggle_button_get_active(b)) on_ai_set(AUTO_INDENT_NONE); }
@@ -1197,8 +1542,30 @@ static void on_enc_combo(GtkComboBox *c, gpointer d)
 
 static void on_appear(GtkComboBox *c, gpointer d)
     { (void)d; g_prefs.appearance = gtk_combo_box_get_active(c); prefs_save(); }
+static void on_plugin_split_routing(GtkCheckButton *b, gpointer d)
+{
+    (void)d;
+    g_prefs.plugin_split_routing = npp_toggle_get_active(GTK_WIDGET(b));
+    extern void plugin_refresh_handles(void);
+    plugin_refresh_handles();          /* live: second handle on/off */
+    prefs_save();
+}
+
+/* GAP-159 — six gains, same list as macOS (PrefWC:3139). */
+static const int k_wheel_gains[] = { 1, 2, 3, 5, 8, 10 };
+static void on_wheel_gain(GtkComboBox *c, gpointer d)
+{
+    (void)d;
+    int i = gtk_combo_box_get_active(c);
+    if (i >= 0 && i < 6) g_prefs.scroll_wheel_gain = k_wheel_gains[i];
+    prefs_save();
+}
+
 static void on_toolbar_scale(GtkComboBox *c, gpointer d)
-    { (void)d; g_prefs.toolbar_icon_scale = gtk_combo_box_get_active(c); toolbar_apply_icon_scale(g_prefs.toolbar_icon_scale); prefs_save(); }
+    { (void)d; g_prefs.toolbar_icon_scale = gtk_combo_box_get_active(c);
+      toolbar_apply_icon_scale(g_prefs.toolbar_icon_scale);
+      toolbar_refresh_icon_sizes();   /* live, like macOS */
+      prefs_save(); }
 
 static void on_edge_mode(GtkComboBox *c, gpointer d)
     { (void)d; g_prefs.edge_mode = gtk_combo_box_get_active(c); editor_apply_prefs(); prefs_save(); }
@@ -1230,6 +1597,13 @@ static void on_str_entry(GtkEntry *e, gpointer d)
     prefs_save();
 }
 
+/* GAP-146 — trampoline: entry "changed" → re-apply editor prefs. */
+static void on_word_chars_changed(GtkEntry *e, gpointer d)
+{
+    (void)e; (void)d;
+    editor_apply_prefs();
+}
+
 static GtkWidget *str_row(GtkWidget *grid, int r, const char *label,
                           char *field, size_t cap)
 {
@@ -1239,7 +1613,7 @@ static GtkWidget *str_row(GtkWidget *grid, int r, const char *label,
     g_object_set_data(G_OBJECT(e), "buflen", GUINT_TO_POINTER((guint)cap));
     g_signal_connect(e, "changed", G_CALLBACK(on_str_entry), field);
     gtk_widget_set_hexpand(e, TRUE);
-    GtkWidget *lbl = gtk_label_new(label);
+    GtkWidget *lbl = gtk_label_new(i18n_translate(label));
     gtk_widget_set_halign(lbl, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(grid), lbl, 0, r, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), e,   1, r, 1, 1);
@@ -1273,6 +1647,7 @@ static void on_backup_interval(GtkSpinButton *s, gpointer d)
 /* Localization — pick the UI language (Preferences > General). The
  * choice persists; i18n_set_language() reloads the translation tables so
  * dialogs opened afterwards use it (the menu bar updates on next launch). */
+static gboolean prefs_rebuild_idle(gpointer u);   /* fwd — defined below */
 static void on_ui_language(GtkComboBox *c, gpointer d)
 {
     (void)d;
@@ -1285,6 +1660,10 @@ static void on_ui_language(GtkComboBox *c, gpointer d)
     /* Retranslate the menu bar in place — no restart needed (#7). */
     extern void main_retranslate_menu(void);
     main_retranslate_menu();
+    /* The prefs dialog itself is a cached singleton built with the OLD
+     * language — rebuild and re-present it (idle: we are inside a
+     * handler of a widget that lives in that dialog). */
+    g_idle_add(prefs_rebuild_idle, NULL);
 }
 
 static GtkWidget *page_general(void)
@@ -1312,19 +1691,19 @@ static GtkWidget *page_general(void)
 
     make_check(g, r++, "Show status bar",                        g_prefs.show_status_bar,         G_CALLBACK(on_status_visible));
     make_check(g, r++, "Show full file path in title bar",       g_prefs.show_full_path_in_title, G_CALLBACK(on_full_path));
-    make_check(g, r++, "Remember session on quit",               g_prefs.remember_session,        G_CALLBACK(on_remember_sess));
+    make_check(g, r++, "Remember current session for next launch",               g_prefs.remember_session,        G_CALLBACK(on_remember_sess));
 
     /* GAP-70 — Tahoe-inspired section, mirroring the macOS General pane
      * layout. "-inspired" on Linux: there is no actual Tahoe/Liquid Glass
      * here, only our flat interpretation. Restart-gated. */
     GtkWidget *th = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(th), "<b>Tahoe-inspired</b>");
+    prefs_markup_bold(GTK_LABEL(th), "Tahoe-inspired");
     gtk_widget_set_halign(th, GTK_ALIGN_START);
     gtk_widget_set_margin_top(th, 8);
     gtk_grid_attach(GTK_GRID(g), th, 0, r++, 2, 1);
     make_check(g, r++, "Switch to the New Tahoe-inspired look (Beta)",
                g_prefs.appearance_style == 1, G_CALLBACK(on_modern_style));
-    GtkWidget *tn = gtk_label_new("Takes effect on next launch.");
+    GtkWidget *tn = gtk_label_new(i18n_translate("Takes effect on next launch."));
     gtk_widget_set_halign(tn, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(g), tn, 0, r++, 2, 1);
 
@@ -1332,7 +1711,7 @@ static GtkWidget *page_general(void)
      * (PreferencesWindowController.mm:771). Off also silences the
      * automatic card; the menu command always checks regardless. */
     GtkWidget *uh = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(uh), "<b>Updates</b>");
+    prefs_markup_bold(GTK_LABEL(uh), "Updates");
     gtk_widget_set_halign(uh, GTK_ALIGN_START);
     gtk_widget_set_margin_top(uh, 8);
     gtk_grid_attach(GTK_GRID(g), uh, 0, r++, 2, 1);
@@ -1361,80 +1740,33 @@ static GtkWidget *page_tab_bar(void)
     return g;
 }
 
-/* Dark Mode radio handlers — three buttons sharing one group. Persist the
- * appearance pref through on_appear's combo path by faking an int and
- * applying directly here (the underlying field is just an int). */
-/* Apply the appearance preference live — no restart needed.
- *   1. Resolve AUTO via desktop color-scheme.
- *   2. Flip GtkSettings/gtk-application-prefer-dark-theme so all GTK
- *      widgets restyle in place.
- *   3. Switch the editor theme to Default vs DarkModeDefault.
- *   4. Re-apply styles to every open Scintilla view.
+/* Dark Mode radio handlers — three buttons sharing one group. All three
+ * route through theme_set_and_apply(), the single seam shared with the
+ * Settings → Appearance menu (it persists the pref and re-applies the
+ * WHOLE appearance: GtkSettings incl. the light-variant theme-name swap,
+ * the user's theme preset, editors, Modern CSS, tab/toolbar chrome).
+ * A local shortcut here once skipped the Modern CSS reload, leaving the
+ * toolbar/tab-strip/status-bar in the old palette until restart.
  * Mirrors macOS _darkModeRadioChanged: at PreferencesWindowController.mm
  * lines 1242-1264.                                                       */
-static void appearance_apply_live(void) {
-    gboolean dark;
-    if (g_prefs.appearance == APPEAR_DARK)       dark = TRUE;
-    else if (g_prefs.appearance == APPEAR_LIGHT) dark = FALSE;
-    else {
-        dark = FALSE;
-        GSettingsSchemaSource *src = g_settings_schema_source_get_default();
-        if (src) {
-            GSettingsSchema *schema = g_settings_schema_source_lookup(
-                src, "org.gnome.desktop.interface", TRUE);
-            if (schema) {
-                if (g_settings_schema_has_key(schema, "color-scheme")) {
-                    GSettings *gs = g_settings_new("org.gnome.desktop.interface");
-                    if (gs) {
-                        gchar *v = g_settings_get_string(gs, "color-scheme");
-                        if (v && strcmp(v, "prefer-dark") == 0) dark = TRUE;
-                        g_free(v); g_object_unref(gs);
-                    }
-                }
-                g_settings_schema_unref(schema);
-            }
-        }
-    }
-    GtkSettings *s = gtk_settings_get_default();
-    if (s) g_object_set(s, "gtk-application-prefer-dark-theme", dark, NULL);
-
-    /* Swap the bundled theme presets so editor colours flip too. */
-    extern void stylestore_load_theme(const char *path);
-    const char *theme_xml = dark
-        ? RESOURCES_DIR "/themes/DarkModeDefault.xml"
-        : NULL;  /* NULL → pristine light default (stylers.model.xml),
-                  * symmetric with Dark loading DarkModeDefault.xml. */
-    stylestore_load_theme(theme_xml);
-
-    /* Re-apply to every open editor view. */
-    extern void editor_reapply_styles(void);
-    editor_reapply_styles();
-
-    /* Reload the tab-strip CSS and the toolbar icons for the new
-     * appearance (toolbar icons come from icons/dark vs icons/light). */
-    extern void main_refresh_theme_chrome(void);
-    main_refresh_theme_chrome();
-}
-
-static void on_dm_auto (GtkToggleButton *b, gpointer d) { (void)d; if (gtk_toggle_button_get_active(b)) { g_prefs.appearance = 0; prefs_save(); appearance_apply_live(); } }
-static void on_dm_light(GtkToggleButton *b, gpointer d) { (void)d; if (gtk_toggle_button_get_active(b)) { g_prefs.appearance = 1; prefs_save(); appearance_apply_live(); } }
-static void on_dm_dark (GtkToggleButton *b, gpointer d) { (void)d; if (gtk_toggle_button_get_active(b)) { g_prefs.appearance = 2; prefs_save(); appearance_apply_live(); } }
+static void on_dm_auto (GtkToggleButton *b, gpointer d) { (void)d; if (gtk_toggle_button_get_active(b)) theme_set_and_apply(THEME_AUTO);  }
+static void on_dm_light(GtkToggleButton *b, gpointer d) { (void)d; if (gtk_toggle_button_get_active(b)) theme_set_and_apply(THEME_LIGHT); }
+static void on_dm_dark (GtkToggleButton *b, gpointer d) { (void)d; if (gtk_toggle_button_get_active(b)) theme_set_and_apply(THEME_DARK);  }
 
 static GtkWidget *page_dark_mode(void)
 {
     /* Dark Mode — 3 radios matching macOS PreferencesWindowController.mm:
-     * 1218 (Auto/Light/Dark). Restart-required on Linux since theme is
-     * decided at gtk_init time via gtk-application-prefer-dark-theme. */
+     * 1218 (Auto/Light/Dark). Applies live via theme_set_and_apply. */
     GtkWidget *g = make_grid();
     int r = 0;
     GtkWidget *header = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(header), "<b>Appearance</b>");
+    prefs_markup_bold(GTK_LABEL(header), "Appearance");
     gtk_widget_set_halign(header, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(g), header, 0, r++, 2, 1);
 
-    GtkWidget *a = gtk_radio_button_new_with_label(NULL, "Auto (Follow System)");
-    GtkWidget *l = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(a), "Light");
-    GtkWidget *d = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(a), "Dark");
+    GtkWidget *a = gtk_radio_button_new_with_label(NULL, i18n_translate("Auto (Follow System)"));
+    GtkWidget *l = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(a), i18n_translate("Light"));
+    GtkWidget *d = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(a), i18n_translate("Dark"));
     if      (g_prefs.appearance == 0) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a), TRUE);
     else if (g_prefs.appearance == 1) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(l), TRUE);
     else                              gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d), TRUE);
@@ -1446,7 +1778,8 @@ static GtkWidget *page_dark_mode(void)
     gtk_grid_attach(GTK_GRID(g), d, 0, r++, 2, 1);
 
     GtkWidget *note = gtk_label_new(
-        "Takes effect on next launch — GTK reads the theme preference at startup.");
+        "Applies immediately. Panels already open keep their old title-bar "
+        "shade until reopened.");
     gtk_widget_set_halign(note, GTK_ALIGN_START);
     gtk_widget_set_margin_top(note, 8);
     gtk_grid_attach(GTK_GRID(g), note, 0, r++, 2, 1);
@@ -1468,9 +1801,9 @@ static GtkWidget *page_auto_completion(void)
 
     /* Completion source (macOS Phase 1 / Windows autoCAction). */
     GtkWidget *md = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(md), "Function completion");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(md), "Word completion");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(md), "Function and word completion");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(md), i18n_translate("Function completion"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(md), i18n_translate("Word completion"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(md), i18n_translate("Function and word completion"));
     gtk_combo_box_set_active(GTK_COMBO_BOX(md),
         (g_prefs.ac_mode >= 0 && g_prefs.ac_mode <= 2) ? g_prefs.ac_mode : 2);
     row(g, r++, "Completion source:", md);
@@ -1487,7 +1820,7 @@ static GtkWidget *page_auto_completion(void)
         g_prefs.ac_ignore_numbers, G_CALLBACK(on_ac_ignore_numbers));
 
     /* Auto-Insert box (macOS Phase 3 / Windows matched-pair conf). */
-    GtkWidget *hdr = gtk_label_new("Auto-Insert:");
+    GtkWidget *hdr = gtk_label_new(i18n_translate("Auto-Insert:"));
     gtk_widget_set_halign(hdr, GTK_ALIGN_START);
     gtk_widget_set_margin_top(hdr, 10);
     gtk_grid_attach(GTK_GRID(g), hdr, 0, r++, 2, 1);
@@ -1517,22 +1850,41 @@ static GtkWidget *page_misc(void)
     make_check(g, r++, "Reverse default date/time order",        g_prefs.date_time_reverse,     G_CALLBACK(on_date_reverse));
     make_check(g, r++, "Keep absent file entries in session",    g_prefs.keep_absent_session,   G_CALLBACK(on_keep_absent));
     make_check(g, r++, "Remember panel visibility across sessions", g_prefs.panel_keep_state,   G_CALLBACK(on_panel_keep));
+    /* GAP-135 — label matches macOS (.mm:3072) for locale-string reuse. */
+    make_check(g, r++, "Use XML-based function list parsers",    g_prefs.funclist_use_xml,      G_CALLBACK(on_funclist_xml));
+    /* GAP-160 — macOS MISC (.mm:3073). */
+    make_check(g, r++, "Route plugin messages to split view editors", g_prefs.plugin_split_routing, G_CALLBACK(on_plugin_split_routing));
 
     GtkWidget *tb = gtk_combo_box_text_new();
     /* 6-step % scale matching macOS PreferencesWindowController.mm:1656.
      * The persisted int is an index 0..5; toolbar.c maps each index to
      * a multiplier in pickScales[]. */
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), "50%");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), "75%");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), "90%");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), "100% (Default)");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), "125%");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), "150%");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), i18n_translate("50%"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), i18n_translate("75%"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), i18n_translate("90%"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), i18n_translate("100% (Default)"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), i18n_translate("125%"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(tb), i18n_translate("150%"));
     int idx = g_prefs.toolbar_icon_scale;
     if (idx < 0 || idx > 5) idx = 3;   /* 100 % default if out of range */
     gtk_combo_box_set_active(GTK_COMBO_BOX(tb), idx);
     row(g, r++, "Toolbar icon size:", tb);
     g_signal_connect(tb, "changed", G_CALLBACK(on_toolbar_scale), NULL);
+
+    /* GAP-159 — macOS MISC "Mouse wheel scroll speed" (PrefWC:3129). */
+    GtkWidget *wg = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(wg), i18n_translate("1× (off)"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(wg), i18n_translate("2×"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(wg), i18n_translate("3×"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(wg), i18n_translate("5×"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(wg), i18n_translate("8×"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(wg), i18n_translate("10×"));
+    int wi = 0;
+    for (int k = 0; k < 6; k++)
+        if (k_wheel_gains[k] == g_prefs.scroll_wheel_gain) { wi = k; break; }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(wg), wi);
+    row(g, r++, "Mouse wheel scroll speed:", wg);
+    g_signal_connect(wg, "changed", G_CALLBACK(on_wheel_gain), NULL);
     return g;
 }
 
@@ -1548,6 +1900,9 @@ static GtkWidget *page_editor(void)
     /* Top group — view checkboxes (mirrors macOS preferences02.png). */
     make_check(g, r++, "Show line numbers",                     g_prefs.show_line_numbers,      G_CALLBACK(on_show_ln));
     make_check(g, r++, "Word wrap",                             g_prefs.word_wrap,              G_CALLBACK(on_word_wrap));
+    make_check(g, r++, "Show indent guides",                    g_prefs.show_indent_guides,     G_CALLBACK(on_show_indent_guides));
+    /* GAP-119 — sits right under Word wrap, as on macOS. */
+    make_check(g, r++, "CJK-friendly word wrap",                g_prefs.cjk_wrap,               G_CALLBACK(on_cjk_wrap));
     make_check(g, r++, "Highlight current line",                g_prefs.highlight_current_line, G_CALLBACK(on_hl_line));
     make_check(g, r++, "Enable virtual space",                  g_prefs.virtual_space,          G_CALLBACK(on_virt_space));
     make_check(g, r++, "Scroll beyond last line",               g_prefs.scroll_beyond_last_line,G_CALLBACK(on_scroll_past));
@@ -1560,19 +1915,19 @@ static GtkWidget *page_editor(void)
 
     /* Caret + font-quality group below (macOS preferences02.png bottom). */
     GtkWidget *cw = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cw), "Thin (1px)");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cw), "Medium (2px)");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cw), "Thick (3px)");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cw), i18n_translate("Thin (1px)"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cw), i18n_translate("Medium (2px)"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cw), i18n_translate("Thick (3px)"));
     gtk_combo_box_set_active(GTK_COMBO_BOX(cw), g_prefs.caret_width - 1);
     row(g, r++, "Caret width:", cw);
 
     /* Line spacing presets (macOS #149). */
     GtkWidget *ls = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), "1.0 (default)");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), "1.2");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), "1.3");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), "1.4");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), "1.5");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), i18n_translate("1.0 (default)"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), i18n_translate("1.2"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), i18n_translate("1.3"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), i18n_translate("1.4"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ls), i18n_translate("1.5"));
     {
         int idx = 0;
         switch (g_prefs.line_spacing10) {
@@ -1593,10 +1948,10 @@ static GtkWidget *page_editor(void)
     g_signal_connect(bl, "value-changed", G_CALLBACK(on_blink), NULL);
 
     GtkWidget *fq = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fq), "Default");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fq), "None");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fq), "Antialiased");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fq), "LCD Optimized");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fq), i18n_translate("Default"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fq), i18n_translate("None"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fq), i18n_translate("Antialiased"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fq), i18n_translate("LCD Optimized"));
     gtk_combo_box_set_active(GTK_COMBO_BOX(fq), g_prefs.font_quality);
     row(g, r++, "Font rendering:", fq);
     g_signal_connect(fq, "changed", G_CALLBACK(on_font_q), NULL);
@@ -1614,15 +1969,36 @@ static GtkWidget *page_indentation(void)
     GtkWidget *g = make_grid();
     int r = 0;
 
+    /* GAP-158 — per-language Indent Settings (macOS PrefWC:1624-1652).
+     * [Default] edits the global pair; a language row edits its
+     * TabCustom override, guarded by "Use default value". */
+    GtkWidget *lc = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(lc), i18n_translate("[Default]"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(lc), i18n_translate("Normal text"));
+    for (int i = 0; ; i++) {
+        const char *disp = main_lang_entry(i, NULL);
+        if (!disp) break;
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(lc), disp);
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(lc), 0);
+    row(g, r++, "Indent Settings:", lc);
+
+    s_ind_defchk = make_check(g, r++, "Use default value", TRUE,
+                              G_CALLBACK(on_ind_use_default));
+    gtk_widget_set_visible(s_ind_defchk, FALSE);   /* hidden on [Default] */
+
     GtkWidget *tw = gtk_spin_button_new_with_range(1, 16, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(tw), g_prefs.tab_width);
     row(g, r++, "Tab / indent size:", tw);
     g_signal_connect(tw, "value-changed", G_CALLBACK(on_tab_width), NULL);
 
-    GtkWidget *rtabs = gtk_radio_button_new_with_label(NULL, "Tab character");
-    GtkWidget *rsp   = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(rtabs), "Space characters");
+    GtkWidget *rtabs = gtk_radio_button_new_with_label(NULL, i18n_translate("Tab character"));
+    GtkWidget *rsp   = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(rtabs), i18n_translate("Space characters"));
     if (g_prefs.use_tabs) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rtabs), TRUE);
     else                  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rsp),   TRUE);
+    s_ind_tw = tw; s_ind_rtabs = rtabs; s_ind_rsp = rsp;
+    s_ind_row = 0;
+    g_signal_connect(lc, "changed", G_CALLBACK(on_ind_lang_changed), NULL);
     GtkWidget *ibx = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_container_add(GTK_CONTAINER(ibx), rtabs);
     gtk_container_add(GTK_CONTAINER(ibx), rsp);
@@ -1630,9 +2006,9 @@ static GtkWidget *page_indentation(void)
     g_signal_connect(rtabs, "toggled", G_CALLBACK(on_use_tabs),   NULL);
     g_signal_connect(rsp,   "toggled", G_CALLBACK(on_use_spaces), NULL);
 
-    GtkWidget *an = gtk_radio_button_new_with_label(NULL, "None");
-    GtkWidget *ab = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(an), "Basic");
-    GtkWidget *aa = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(an), "Advanced (detect blocks)");
+    GtkWidget *an = gtk_radio_button_new_with_label(NULL, i18n_translate("None"));
+    GtkWidget *ab = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(an), i18n_translate("Basic"));
+    GtkWidget *aa = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(an), i18n_translate("Advanced (detect blocks)"));
     if      (g_prefs.auto_indent == AUTO_INDENT_NONE)     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(an), TRUE);
     else if (g_prefs.auto_indent == AUTO_INDENT_ADVANCED) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(aa), TRUE);
     else                                                  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ab), TRUE);
@@ -1663,9 +2039,9 @@ static GtkWidget *page_margins(void)
     make_check(g, r++, "Dynamic line number width", g_prefs.line_num_dyn_width, G_CALLBACK(on_ln_dyn));
 
     GtkWidget *em = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(em), "Off");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(em), "Line");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(em), "Background");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(em), i18n_translate("Off"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(em), i18n_translate("Line"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(em), i18n_translate("Background"));
     gtk_combo_box_set_active(GTK_COMBO_BOX(em), g_prefs.edge_mode);
     row(g, r++, "Vertical edge:", em);
     g_signal_connect(em, "changed", G_CALLBACK(on_edge_mode), NULL);
@@ -1676,11 +2052,11 @@ static GtkWidget *page_margins(void)
     g_signal_connect(ec, "value-changed", G_CALLBACK(on_edge_col), NULL);
 
     GtkWidget *fs = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), "Box tree");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), "Circle tree");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), "Arrow");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), "Simple +/-");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), "None");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), i18n_translate("Box tree"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), i18n_translate("Circle tree"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), i18n_translate("Arrow"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), i18n_translate("Simple +/-"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(fs), i18n_translate("None"));
     gtk_combo_box_set_active(GTK_COMBO_BOX(fs), g_prefs.fold_style);
     row(g, r++, "Fold style:", fs);
     g_signal_connect(fs, "changed", G_CALLBACK(on_fold), NULL);
@@ -1703,9 +2079,9 @@ static GtkWidget *page_new_document(void)
     GtkWidget *g = make_grid();
     int r = 0;
 
-    GtkWidget *lf = gtk_radio_button_new_with_label(NULL, "Unix (LF)");
-    GtkWidget *cl = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(lf), "Windows (CRLF)");
-    GtkWidget *cr = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(lf), "Old Mac (CR)");
+    GtkWidget *lf = gtk_radio_button_new_with_label(NULL, i18n_translate("Unix (LF)"));
+    GtkWidget *cl = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(lf), i18n_translate("Windows (CRLF)"));
+    GtkWidget *cr = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(lf), i18n_translate("Old Mac (CR)"));
     switch (g_prefs.default_eol) {
     case 0:  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cl), TRUE); break;
     case 1:  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cr), TRUE); break;
@@ -1778,12 +2154,19 @@ static GtkWidget *page_delimiter(void)
 
     GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_grid_attach(GTK_GRID(g), sep, 0, r++, 2, 1);
-    GtkWidget *lb = gtk_label_new("Word characters");
+    GtkWidget *lb = gtk_label_new(i18n_translate("Word characters"));
     gtk_widget_set_halign(lb, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(g), lb, 0, r++, 2, 1);
 
     make_check(g, r++, "Use Scintilla default word characters", g_prefs.word_chars_use_default, G_CALLBACK(on_wc_default));
-    str_row(g, r++, "Extra word chars:", g_prefs.word_chars, sizeof(g_prefs.word_chars));
+    {
+        GtkWidget *e = str_row(g, r++, "Extra word chars:",
+                               g_prefs.word_chars, sizeof(g_prefs.word_chars));
+        /* GAP-146 — re-apply live; runs after str_row's own handler has
+         * copied the text into g_prefs.word_chars. */
+        g_signal_connect_after(e, "changed",
+                               G_CALLBACK(on_word_chars_changed), NULL);
+    }
 
     return g;
 }
@@ -1837,13 +2220,25 @@ static void on_tbc_standard(GtkToggleButton *b, gpointer u)
     toolbar_live_apply();
 }
 
+/* GAP-170 — Preferences ▸ Toolbar ▸ Hide (macOS 5c876f1, tag 905).
+ * The checkbox reads "Hide", so checked means NOT shown; the live apply
+ * goes through main.c's chrome_update so Post-It / Distraction Free
+ * keep precedence and restore from the pref on exit. */
+static void on_toolbar_hide(GtkToggleButton *b, gpointer u)
+{
+    (void)u;
+    g_prefs.show_toolbar = !gtk_toggle_button_get_active(b);
+    main_chrome_update();
+    prefs_save();
+}
+
 static GtkWidget *page_toolbar(void)
 {
     GtkWidget *g = make_grid();
     int r = 0;
 
     GtkWidget *h = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(h), "<b>Icon colorization</b>");
+    prefs_markup_bold(GTK_LABEL(h), "Icon colorization");
     gtk_widget_set_halign(h, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(g), h, 0, r++, 2, 1);
 
@@ -1861,7 +2256,7 @@ static GtkWidget *page_toolbar(void)
     }
 
     GtkWidget *hc = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(hc), "<b>Color</b>");
+    prefs_markup_bold(GTK_LABEL(hc), "Color");
     gtk_widget_set_halign(hc, GTK_ALIGN_START);
     gtk_widget_set_margin_top(hc, 8);
     gtk_grid_attach(GTK_GRID(g), hc, 0, r++, 2, 1);
@@ -1897,6 +2292,10 @@ static GtkWidget *page_toolbar(void)
                g_prefs.toolbar_color_plugins, G_CALLBACK(on_tbc_plugins));
     make_check(g, r++, "Standard icons (mode-agnostic classic set)",
                g_prefs.toolbar_standard_icons, G_CALLBACK(on_tbc_standard));
+    /* GAP-170 — same "Hide" as Windows Preferences ▸ Toolbar (string id
+     * 6102, so every shipped localization translates it). Last row. */
+    make_check(g, r++, "Hide", !g_prefs.show_toolbar,
+               G_CALLBACK(on_toolbar_hide));
     return g;
 }
 
@@ -1937,13 +2336,76 @@ static void on_cloud_path_changed(GtkEditable *e, gpointer radio)
         cloud_choice_write(gtk_editable_get_text(e));
 }
 
+/* GAP-160 — macOS cloud-pane affordances (PrefWC:2702-2852): a "…"
+ * folder chooser and a live status line under the path field —
+ * "" (no cloud / empty), gray restart prompt (usable dir), red
+ * "Invalid path." (macOS _backupPathUsable = is/can-become a writable
+ * directory). */
+static GtkWidget *s_cloud_status;
+static GtkWidget *s_cloud_entry;
+static GtkWidget *s_cloud_rb_path;
+
+static gboolean cloud_path_usable(const char *p)
+{
+    if (!p || !*p) return FALSE;
+    if (g_file_test(p, G_FILE_TEST_IS_DIR))
+        return g_access(p, W_OK) == 0;
+    if (g_file_test(p, G_FILE_TEST_EXISTS)) return FALSE;  /* a file */
+    gchar *parent = g_path_get_dirname(p);
+    gboolean ok = g_file_test(parent, G_FILE_TEST_IS_DIR) &&
+                  g_access(parent, W_OK) == 0;
+    g_free(parent);
+    return ok;
+}
+
+static void cloud_status_refresh(void)
+{
+    if (!s_cloud_status) return;
+    const char *p = s_cloud_entry
+        ? gtk_editable_get_text(GTK_EDITABLE(s_cloud_entry)) : "";
+    if (!npp_toggle_get_active(s_cloud_rb_path) || !p || !*p) {
+        gtk_label_set_text(GTK_LABEL(s_cloud_status), "");
+    } else if (cloud_path_usable(p)) {
+        gtk_label_set_markup(GTK_LABEL(s_cloud_status),
+            "<small>Please restart Nextpad++ to take effect.</small>");
+    } else {
+        gtk_label_set_markup(GTK_LABEL(s_cloud_status),
+            "<small><span foreground='#C01010'>Invalid path.</span></small>");
+    }
+}
+
+static void on_cloud_status_any(GtkWidget *w, gpointer d)
+{
+    (void)w; (void)d;
+    cloud_status_refresh();
+}
+
+static void on_cloud_browse(GtkButton *b, gpointer entry)
+{
+    (void)b;
+    GtkWidget *dlg = gtk_file_chooser_dialog_new(
+        "Choose Cloud Folder", NULL, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Select", GTK_RESPONSE_ACCEPT, NULL);
+    char *chosen = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT)
+        chosen = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+    gtk_widget_destroy(dlg);
+    if (chosen) {
+        npp_toggle_set_active(s_cloud_rb_path, TRUE);
+        /* "changed" fires cloud_choice_write + status refresh. */
+        gtk_editable_set_text(GTK_EDITABLE(entry), chosen);
+        g_free(chosen);
+    }
+}
+
 static GtkWidget *page_cloud_link(void)
 {
     GtkWidget *g = make_grid();
     int r = 0;
 
     GtkWidget *hc = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(hc), "<b>Settings on cloud</b>");
+    prefs_markup_bold(GTK_LABEL(hc), "Settings on cloud");
     gtk_widget_set_halign(hc, GTK_ALIGN_START);
     gtk_grid_attach(GTK_GRID(g), hc, 0, r++, 2, 1);
 
@@ -1951,7 +2413,7 @@ static GtkWidget *page_cloud_link(void)
     g_file_get_contents(npp_cloud_choice_file(), &saved, NULL, NULL);
     if (saved) g_strstrip(saved);
 
-    GtkWidget *rb_none = npp_radio_new(NULL, "No Cloud");
+    GtkWidget *rb_none = npp_radio_new(NULL, i18n_translate("No Cloud"));
     GtkWidget *rb_path = npp_radio_new(rb_none,
                                        "Set your cloud location path here:");
     GtkWidget *path_entry = gtk_entry_new();
@@ -1964,7 +2426,28 @@ static GtkWidget *page_cloud_link(void)
 
     gtk_grid_attach(GTK_GRID(g), rb_none, 0, r++, 2, 1);
     gtk_grid_attach(GTK_GRID(g), rb_path, 0, r++, 2, 1);
-    gtk_grid_attach(GTK_GRID(g), path_entry, 0, r++, 2, 1);
+    {   /* GAP-160 — entry + "…" chooser side by side + status line. */
+        GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget *browse = gtk_button_new_with_label(i18n_translate("…"));
+        gtk_widget_set_tooltip_text(browse, "Choose folder");
+        npp_box_pack(GTK_BOX(hb), path_entry, TRUE, 0);
+        npp_box_pack(GTK_BOX(hb), browse, FALSE, 0);
+        gtk_grid_attach(GTK_GRID(g), hb, 0, r++, 2, 1);
+        g_signal_connect(browse, "clicked",
+                         G_CALLBACK(on_cloud_browse), path_entry);
+        s_cloud_entry   = path_entry;
+        s_cloud_rb_path = rb_path;
+        s_cloud_status  = gtk_label_new("");
+        gtk_widget_set_halign(s_cloud_status, GTK_ALIGN_START);
+        gtk_grid_attach(GTK_GRID(g), s_cloud_status, 0, r++, 2, 1);
+        g_signal_connect(path_entry, "changed",
+                         G_CALLBACK(on_cloud_status_any), NULL);
+        g_signal_connect(rb_none, "toggled",
+                         G_CALLBACK(on_cloud_status_any), NULL);
+        g_signal_connect(rb_path, "toggled",
+                         G_CALLBACK(on_cloud_status_any), NULL);
+        cloud_status_refresh();
+    }
     GtkWidget *note = gtk_label_new(NULL);
     gtk_label_set_markup(GTK_LABEL(note),
         "<small>Settings (config, styles, shortcuts, user languages) move to "
@@ -1978,7 +2461,7 @@ static GtkWidget *page_cloud_link(void)
     g_signal_connect(path_entry, "changed", G_CALLBACK(on_cloud_path_changed), rb_path);
 
     GtkWidget *h = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(h), "<b>Clickable Link Settings</b>");
+    prefs_markup_bold(GTK_LABEL(h), "Clickable Link Settings");
     gtk_widget_set_halign(h, GTK_ALIGN_START);
     gtk_widget_set_margin_top(h, 12);
     gtk_grid_attach(GTK_GRID(g), h, 0, r++, 2, 1);
@@ -2117,7 +2600,7 @@ static GtkWidget *page_backup(void)
                      G_CALLBACK(on_backup_interval), NULL);
 
     /* Custom backup location (macOS 7670433 / GAP-16). */
-    GtkWidget *loc = gtk_label_new("Backup location:");
+    GtkWidget *loc = gtk_label_new(i18n_translate("Backup location:"));
     gtk_widget_set_halign(loc, GTK_ALIGN_START);
     gtk_widget_set_margin_top(loc, 6);
     gtk_grid_attach(GTK_GRID(g), loc, 0, r++, 2, 1);
@@ -2146,8 +2629,8 @@ static GtkWidget *page_backup(void)
     gtk_grid_attach(GTK_GRID(g), s_backup_dir_entry, 0, r++, 2, 1);
 
     GtkWidget *bbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget *bchoose = gtk_button_new_with_label("Choose…");
-    GtkWidget *breset  = gtk_button_new_with_label("Reset to Default");
+    GtkWidget *bchoose = gtk_button_new_with_label(i18n_translate("Choose…"));
+    GtkWidget *breset  = gtk_button_new_with_label(i18n_translate("Reset to Default"));
     gtk_box_append(GTK_BOX(bbox), bchoose);
     gtk_box_append(GTK_BOX(bbox), breset);
     gtk_widget_set_halign(bbox, GTK_ALIGN_START);
@@ -2176,6 +2659,19 @@ static GtkWidget *page_backup(void)
 /* ------------------------------------------------------------------ */
 
 static GtkWidget *s_prefs_dlg = NULL;
+/* GAP-i18n — destroy + rebuild the dialog after a UI-language switch. */
+static gboolean prefs_rebuild_idle(gpointer u)
+{
+    (void)u;
+    if (!s_prefs_dlg) return G_SOURCE_REMOVE;
+    GtkWidget *parent = GTK_WIDGET(
+        gtk_window_get_transient_for(GTK_WINDOW(s_prefs_dlg)));
+    gtk_widget_destroy(s_prefs_dlg);
+    s_prefs_dlg = NULL;
+    extern void prefs_dialog_show(GtkWidget *);
+    prefs_dialog_show(parent);
+    return G_SOURCE_REMOVE;
+}
 
 static void on_prefs_response(GtkDialog *dlg, gint r, gpointer d)
 {
@@ -2240,7 +2736,7 @@ static GtkWidget *page_tahoe(void)
     gtk_container_set_border_width(GTK_CONTAINER(v), 12);
 
     GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title), "<b>Toolbar Groups</b>");
+    prefs_markup_bold(GTK_LABEL(title), "Toolbar Groups");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
     gtk_container_add(GTK_CONTAINER(v), title);
 
@@ -2280,10 +2776,10 @@ static GtkWidget *page_tahoe(void)
         gtk_widget_set_margin_start(lbl, 16);
         gtk_widget_set_hexpand(lbl, TRUE);
         GtkWidget *combo = gtk_combo_box_text_new();
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "Toolbar");
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), i18n_translate("Toolbar"));
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo),
                                        "Overflow menu");
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "Hidden");
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), i18n_translate("Hidden"));
         gtk_combo_box_set_active(GTK_COMBO_BOX(combo), place);
         /* The snapshot strings die on the next item_count() — copy. */
         g_object_set_data_full(G_OBJECT(combo), "tb-group",
@@ -2298,7 +2794,7 @@ static GtkWidget *page_tahoe(void)
     }
     gtk_container_add(GTK_CONTAINER(v), grid);
 
-    GtkWidget *reset = gtk_button_new_with_label("Reset to Defaults");
+    GtkWidget *reset = gtk_button_new_with_label(i18n_translate("Reset to Defaults"));
     gtk_widget_set_halign(reset, GTK_ALIGN_START);
     gtk_widget_set_margin_top(reset, 8);
     g_signal_connect(reset, "clicked", G_CALLBACK(on_tahoe_reset), NULL);
@@ -2313,9 +2809,238 @@ static GtkWidget *page_tahoe(void)
     return v;
 }
 
+/* ══ GAP-128 — File Association page (macOS pane / Windows regExtDlg).
+ * Three lists: categories, the selected category's extensions, and every
+ * extension currently registered to us. Linux associations are per-MIME-
+ * type (see fileassoc.h), so registering one extension covers its type
+ * siblings — the status line says so when an extension is selected. ══ */
+
+static GtkWidget *fa_cat_list, *fa_ext_list, *fa_reg_list;
+static GtkWidget *fa_custom_row, *fa_custom_entry, *fa_status;
+
+static void fa_list_clear(GtkWidget *lb)
+{
+    GtkListBoxRow *row;
+    while ((row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(lb), 0)))
+        gtk_list_box_remove(GTK_LIST_BOX(lb), GTK_WIDGET(row));
+}
+
+static void fa_list_add(GtkWidget *lb, const char *text)
+{
+    GtkWidget *l = gtk_label_new(text);
+    gtk_widget_set_halign(l, GTK_ALIGN_START);
+    gtk_widget_set_margin_start(l, 6);
+    gtk_widget_set_margin_end(l, 6);
+    GtkWidget *row = gtk_list_box_row_new();
+    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), l);
+    g_object_set_data_full(G_OBJECT(row), "fa-ext", g_strdup(text), g_free);
+    gtk_list_box_append(GTK_LIST_BOX(lb), row);
+}
+
+static const char *fa_row_ext(GtkListBoxRow *row)
+{
+    return row ? g_object_get_data(G_OBJECT(row), "fa-ext") : NULL;
+}
+
+static void fa_refresh_registered(void)
+{
+    fa_list_clear(fa_reg_list);
+    gchar **regs = fileassoc_registered_list();
+    for (int i = 0; regs[i]; i++) fa_list_add(fa_reg_list, regs[i]);
+    g_strfreev(regs);
+}
+
+static void fa_refresh_exts(void)
+{
+    fa_list_clear(fa_ext_list);
+    GtkListBoxRow *cr =
+        gtk_list_box_get_selected_row(GTK_LIST_BOX(fa_cat_list));
+    int idx = cr ? gtk_list_box_row_get_index(cr) : 0;
+    gboolean customize = fileassoc_category_is_customize(idx);
+    gtk_widget_set_visible(fa_custom_row, customize);
+    if (customize) {
+        gchar **customs = fileassoc_custom_list();
+        for (int i = 0; customs[i]; i++) fa_list_add(fa_ext_list, customs[i]);
+        g_strfreev(customs);
+    } else {
+        int n = 0;
+        const char *const *exts = fileassoc_category_exts(idx, &n);
+        for (int i = 0; i < n; i++) fa_list_add(fa_ext_list, exts[i]);
+    }
+}
+
+static void on_fa_cat_selected(GtkListBox *lb, GtkListBoxRow *row, gpointer u)
+{
+    (void)lb; (void)row; (void)u;
+    fa_refresh_exts();
+    gtk_label_set_text(GTK_LABEL(fa_status), "");
+}
+
+static void on_fa_ext_selected(GtkListBox *lb, GtkListBoxRow *row, gpointer u)
+{
+    (void)lb; (void)u;
+    const char *ext = fa_row_ext(row);
+    if (!ext) { gtk_label_set_text(GTK_LABEL(fa_status), ""); return; }
+    char *mime = fileassoc_ext_to_mime(ext);
+    char *msg = mime
+        ? g_strdup_printf("%s → %s  (registering covers every %s extension)",
+                          ext, mime, mime)
+        : g_strdup_printf("%s has no known MIME type — registering is a "
+                          "no-op for now", ext);
+    gtk_label_set_text(GTK_LABEL(fa_status), msg);
+    g_free(msg);
+    g_free(mime);
+}
+
+static void on_fa_register(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    const char *ext = fa_row_ext(
+        gtk_list_box_get_selected_row(GTK_LIST_BOX(fa_ext_list)));
+    if (!ext) return;
+    char *err = NULL;
+    if (fileassoc_register(ext, &err)) {
+        char *m = g_strdup_printf("%s is now registered to Nextpad++", ext);
+        gtk_label_set_text(GTK_LABEL(fa_status), m);
+        g_free(m);
+    } else {
+        gtk_label_set_text(GTK_LABEL(fa_status),
+                           err ? err : "Registration failed");
+    }
+    g_free(err);
+    fa_refresh_registered();
+}
+
+static void on_fa_unregister(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    const char *ext = fa_row_ext(
+        gtk_list_box_get_selected_row(GTK_LIST_BOX(fa_reg_list)));
+    if (!ext) return;
+    char *err = NULL;
+    if (fileassoc_unregister(ext, &err)) {
+        char *m = g_strdup_printf("%s unregistered (previous handler "
+                                  "restored when one was remembered)", ext);
+        gtk_label_set_text(GTK_LABEL(fa_status), m);
+        g_free(m);
+    } else {
+        gtk_label_set_text(GTK_LABEL(fa_status),
+                           err ? err : "Unregister failed");
+    }
+    g_free(err);
+    fa_refresh_registered();
+}
+
+static void on_fa_add_custom(GtkButton *b, gpointer u)
+{
+    (void)b; (void)u;
+    const char *raw = gtk_editable_get_text(GTK_EDITABLE(fa_custom_entry));
+    char *norm = fileassoc_normalize_input(raw);
+    if (!norm) {
+        gtk_label_set_text(GTK_LABEL(fa_status),
+                           "Not a valid extension — use e.g. \".foo\"");
+        return;
+    }
+    if (fileassoc_custom_add(norm)) {
+        gtk_editable_set_text(GTK_EDITABLE(fa_custom_entry), "");
+        fa_refresh_exts();
+        char *mime = fileassoc_ext_to_mime(norm);
+        char *m = mime
+            ? g_strdup_printf("%s added (%s)", norm, mime)
+            : g_strdup_printf("%s added — no known MIME type yet, so "
+                              "registering it is a no-op for now", norm);
+        gtk_label_set_text(GTK_LABEL(fa_status), m);
+        g_free(m);
+        g_free(mime);
+    } else {
+        gtk_label_set_text(GTK_LABEL(fa_status),
+                           "Already in the extension table");
+    }
+    g_free(norm);
+}
+
+static GtkWidget *fa_scrolled(GtkWidget *list, int w)
+{
+    GtkWidget *sw = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw),
+        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_has_frame(GTK_SCROLLED_WINDOW(sw), TRUE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), list);
+    gtk_widget_set_size_request(sw, w, 330);
+    gtk_widget_set_vexpand(sw, TRUE);
+    return sw;
+}
+
+static GtkWidget *page_file_association(void)
+{
+    GtkWidget *g = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(g), 10);
+    gtk_grid_set_row_spacing(GTK_GRID(g), 6);
+
+    GtkWidget *hl = gtk_label_new(i18n_translate("Supported extensions:"));
+    gtk_widget_set_halign(hl, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(g), hl, 0, 0, 2, 1);
+    GtkWidget *hr = gtk_label_new(i18n_translate("Registered"));
+    gtk_widget_set_halign(hr, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(g), hr, 3, 0, 1, 1);
+
+    fa_cat_list = gtk_list_box_new();
+    fa_ext_list = gtk_list_box_new();
+    fa_reg_list = gtk_list_box_new();
+    for (int i = 0; i < fileassoc_category_count(); i++)
+        fa_list_add(fa_cat_list, fileassoc_category_name(i));
+
+    gtk_grid_attach(GTK_GRID(g), fa_scrolled(fa_cat_list, 160), 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(g), fa_scrolled(fa_ext_list, 120), 1, 1, 1, 1);
+
+    GtkWidget *bb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_valign(bb, GTK_ALIGN_CENTER);
+    GtkWidget *reg = gtk_button_new_with_label(i18n_translate(">"));
+    GtkWidget *unr = gtk_button_new_with_label(i18n_translate("<"));
+    g_signal_connect(reg, "clicked", G_CALLBACK(on_fa_register), NULL);
+    g_signal_connect(unr, "clicked", G_CALLBACK(on_fa_unregister), NULL);
+    gtk_box_append(GTK_BOX(bb), reg);
+    gtk_box_append(GTK_BOX(bb), unr);
+    gtk_grid_attach(GTK_GRID(g), bb, 2, 1, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(g), fa_scrolled(fa_reg_list, 160), 3, 1, 1, 1);
+
+    /* customize row — visible only for the customize category */
+    fa_custom_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    fa_custom_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(fa_custom_entry), ".ext");
+    gtk_widget_set_hexpand(fa_custom_entry, TRUE);
+    GtkWidget *add = gtk_button_new_with_label(i18n_translate("Add"));
+    g_signal_connect(add, "clicked", G_CALLBACK(on_fa_add_custom), NULL);
+    gtk_box_append(GTK_BOX(fa_custom_row), fa_custom_entry);
+    gtk_box_append(GTK_BOX(fa_custom_row), add);
+    gtk_grid_attach(GTK_GRID(g), fa_custom_row, 0, 2, 2, 1);
+
+    fa_status = gtk_label_new("");
+    gtk_widget_set_halign(fa_status, GTK_ALIGN_START);
+    gtk_label_set_wrap(GTK_LABEL(fa_status), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(fa_status), 0.0f);
+    gtk_widget_add_css_class(fa_status, "dim-label");
+    gtk_grid_attach(GTK_GRID(g), fa_status, 0, 3, 4, 1);
+
+    /* Signals AFTER construction so the initial population can't fire
+     * callbacks against half-built widgets. */
+    g_signal_connect(fa_cat_list, "row-selected",
+                     G_CALLBACK(on_fa_cat_selected), NULL);
+    g_signal_connect(fa_ext_list, "row-selected",
+                     G_CALLBACK(on_fa_ext_selected), NULL);
+
+    gtk_list_box_select_row(GTK_LIST_BOX(fa_cat_list),
+        gtk_list_box_get_row_at_index(GTK_LIST_BOX(fa_cat_list), 0));
+    fa_refresh_exts();
+    fa_refresh_registered();
+    gtk_widget_set_visible(fa_custom_row, FALSE);
+    return g;
+}
+
 static GtkWidget *prefs_tab_label(const char *text)
 {
-    GtkWidget *lbl = gtk_label_new(text);
+    GtkWidget *lbl = gtk_label_new(i18n_translate(text));
     gtk_label_set_xalign(GTK_LABEL(lbl), 1.0f);
     gtk_widget_set_halign(lbl, GTK_ALIGN_FILL);
     gtk_widget_set_hexpand(lbl, TRUE);
@@ -2331,10 +3056,10 @@ void prefs_dialog_show(GtkWidget *parent)
     }
 
     s_prefs_dlg = gtk_dialog_new_with_buttons(
-        "Preferences",
+        i18n_translate("Preferences"),
         GTK_WINDOW(parent),
         GTK_DIALOG_DESTROY_WITH_PARENT,
-        "_Close", GTK_RESPONSE_CLOSE,
+        i18n_translate("_Close"), GTK_RESPONSE_CLOSE,
         NULL);
     gtk_window_set_default_size(GTK_WINDOW(s_prefs_dlg), 600, 500);
 
@@ -2390,10 +3115,13 @@ void prefs_dialog_show(GtkWidget *parent)
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_toolbar()),          prefs_tab_label("Toolbar"));
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_margins()),         prefs_tab_label("Margins"));
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_new_document()),    prefs_tab_label("New Document"));
+    /* GAP-128 — File Association sits between New Document and Backup,
+     * matching the macOS sidebar slot. */
+    gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_file_association()), prefs_tab_label("File Association"));
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_backup()),          prefs_tab_label("Backup"));
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_auto_completion()), prefs_tab_label("Auto-Completion"));
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_searching()),       prefs_tab_label("Searching"));
-    gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_cloud_link()),       prefs_tab_label("Cloud and Link"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_cloud_link()),       prefs_tab_label("Cloud & Link"));
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_delimiter()),       prefs_tab_label("Delimiter"));
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_performance()),     prefs_tab_label("Performance"));
     gtk_notebook_append_page(GTK_NOTEBOOK(nb), scroll(page_misc()),            prefs_tab_label("MISC."));

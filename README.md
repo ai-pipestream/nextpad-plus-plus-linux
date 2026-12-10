@@ -284,8 +284,10 @@ Curl failure diagnostics are written to the application log/stderr while the
 status bar retains the concise error.
 
 Cloned views share one Scintilla document. An edit in either view refreshes
-the semantic index, and the heatmap is drawn on that shared document. Closing
-one of two clones leaves the heatmap and the bookmarks semantic search added.
+the semantic index, and the heatmap is drawn on that shared document. The
+document map keeps a private copy of the text, so the heatmap is not drawn
+on the map. Closing one of two clones leaves the heatmap and the bookmarks
+semantic search added.
 Closing the last view of the document removes only those bookmarks. Bookmarks
 are tracked by marker handle, so an edit that moves lines does not make a
 later removal targets the owned marker. Scintilla may move a deleted line's
@@ -296,8 +298,9 @@ search selection is cleared or rebuilt.
 The heatmap obtains its indicator through `npp_alloc_one_indicator`, which
 shares the host allocator used by plugin calls to `NPPM_ALLOCATEINDICATOR`. The allocator starts at indicator 9 and skips
 indicator 9 (incremental search) and indicator 19 (clickable links), so the
-first slot it hands out is 10. Allocation is capped at 20; higher slots belong
-to the editor (including Mark All at 31). Failed requests return output 0. The search
+first slot it hands out is 10. Allocation is capped at 20. The editor owns
+the higher slots: Mark uses 21 through 25, incremental search uses 28, and
+Mark All uses 31. Failed requests return output 0. The search
 bar is created before plugins load and takes that first slot. A plugin request
 that fits in the gaps around indicators 9 and 19 still succeeds.
 

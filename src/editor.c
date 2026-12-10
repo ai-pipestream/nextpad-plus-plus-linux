@@ -6,6 +6,13 @@
 #include "prefs.h"
 #include <unistd.h>  /* access() for read-only detection */
 #include <sys/stat.h>
+#include <stdbool.h> /* GAP-119 — the CJK-wrap gate is a C++ `extern "C" bool` */
+
+/* GAP-119 (macOS c020d4b #275) — CJK-friendly word wrap hook exported by
+ * the vendored Scintilla (scintilla-patches/0012). App-global; returns
+ * the previous value. Seeded at editor_init, flipped by
+ * editor_apply_prefs. */
+extern bool NextpadSetCJKFriendlyWrap(bool enabled);
 #include "statusbar.h"
 #include "lexer.h"
 #include "langsmgr.h"
@@ -76,6 +83,53 @@ static void link_gen_bump(GtkWidget *sci)
                                                 "npp-link-gen"));
     g_object_set_data(G_OBJECT(sci), "npp-link-gen",
                       GINT_TO_POINTER(gen + 1));
+}
+
+/* GAP-134 — smart-highlight re-marking, deferred to idle for the same
+ * reason as the links above: this backend delivers SCN_UPDATEUI from
+ * inside Editor::Paint, and mutating indicators there abandons the
+ * in-flight frame (every wheel notch would paint twice). Coalesced per
+ * editor via the same object-data latch pattern. */
+static sptr_t sci_msg(GtkWidget *sci, unsigned int msg, uptr_t w, sptr_t l);
+
+static gboolean smarthl_update_idle(gpointer data)
+{
+    GtkWidget *sci = data;
+    g_object_set_data(G_OBJECT(sci), "npp-sh-idle", NULL);
+
+    /* Feedback-loop breaker (found live): the engine's own
+     * INDICATORCLEARRANGE/FILLRANGE raise SC_MOD_CHANGEINDICATOR, which
+     * surfaces as SC_UPDATE_CONTENT in the NEXT UPDATEUI — without this
+     * memo the pass re-arms itself every frame, forever (measured: the
+     * engine ran 77× in seconds and starved GLib timers). Skip when
+     * neither the selection nor the TEXT generation ("npp-link-gen",
+     * bumped only on insert/delete — indicator churn doesn't move it)
+     * changed since the last pass. Direct callers (Find All in Current,
+     * the prefs live-apply) bypass this by calling the engine straight. */
+    sptr_t a = sci_msg(sci, SCI_GETSELECTIONSTART, 0, 0);
+    sptr_t b = sci_msg(sci, SCI_GETSELECTIONEND,   0, 0);
+    int gen  = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(sci),
+                                                 "npp-link-gen"));
+    gchar *memo = g_strdup_printf("%ld:%ld:%d", (long)a, (long)b, gen);
+    const char *last = g_object_get_data(G_OBJECT(sci), "npp-sh-memo");
+    if (last && strcmp(last, memo) == 0) {
+        g_free(memo);
+        g_object_unref(sci);
+        return G_SOURCE_REMOVE;
+    }
+    g_object_set_data_full(G_OBJECT(sci), "npp-sh-memo", memo, g_free);
+
+    extern void main_smarthighlight_update(GtkWidget *);
+    main_smarthighlight_update(sci);
+    g_object_unref(sci);
+    return G_SOURCE_REMOVE;
+}
+
+static void smarthl_update_schedule(GtkWidget *sci)
+{
+    if (g_object_get_data(G_OBJECT(sci), "npp-sh-idle")) return;
+    g_object_set_data(G_OBJECT(sci), "npp-sh-idle", GINT_TO_POINTER(1));
+    g_idle_add(smarthl_update_idle, g_object_ref(sci));
 }
 
 /* Forward decls for the watermark block (defined later in this file). */
@@ -220,7 +274,8 @@ static int sci_page_num(GtkWidget *sci)
     return (nb && sw) ? gtk_notebook_page_num(nb, sw) : -1;
 }
 
-static void refresh_tab_label(int page);
+/* GAP-168 — keyed by the view, not by a primary-notebook page index. */
+static void refresh_tab_label_for(GtkWidget *sci);
 static void update_window_title(void);
 
 /* ------------------------------------------------------------------ */
@@ -231,14 +286,49 @@ static void update_window_title(void);
  *   forced_enc = NULL  → auto-detect (default reload behaviour)
  *   forced_enc = "…"   → bypass detection, use the named encoding
  *                        (Reload-with-encoding from the Encoding menu) */
-static void reload_doc_from_disk_with_enc(NppDoc *doc, const char *forced_enc)
+/* Returns FALSE on a read failure, with the reason in *err_msg (caller
+ * frees; may be NULL). GAP-129: callers decide — a silent monitored
+ * reload just waits for the next change event (we are event-driven, so
+ * no retry cap is needed, unlike macOS's 1 s poll), while a reload the
+ * USER asked for reports the failure once. */
+/* G3.9a / GAP-175 (macOS 44d1d24 #312) — EOL mode from the loaded bytes.
+ * Sample the first 4 KB of the decoded UTF-8 (LF/CR are single-byte ASCII
+ * so the source encoding doesn't matter) and count; the dominant line
+ * ending wins, empty / single-line input falls back to the pref. Shared by
+ * open, reload / reload-with-encoding and the session backup restores —
+ * previously only editor_open_path detected, so a file that changed
+ * CRLF→LF on disk kept the stale mode across a Reload. */
+int editor_detect_eol(const char *utf8, gsize utf8_len)
 {
+    gsize sample = utf8_len < 4096 ? utf8_len : 4096;
+    int crlf = 0, cr = 0, lf = 0;
+    for (gsize i = 0; i < sample; i++) {
+        if (utf8[i] == '\r') {
+            if (i + 1 < sample && utf8[i + 1] == '\n') { crlf++; i++; }
+            else                                       { cr++; }
+        } else if (utf8[i] == '\n') {
+            lf++;
+        }
+    }
+    int eol_mode = g_prefs.default_eol;
+    if (crlf > cr && crlf > lf)      eol_mode = SC_EOL_CRLF;
+    else if (cr > lf && cr > crlf)   eol_mode = SC_EOL_CR;
+    else if (lf > 0)                 eol_mode = SC_EOL_LF;
+    return eol_mode;
+}
+
+static gboolean reload_doc_from_disk_with_enc(NppDoc *doc,
+                                              const char *forced_enc,
+                                              char **err_msg)
+{
+    if (err_msg) *err_msg = NULL;
     gchar  *contents = NULL;
     gsize   len      = 0;
     GError *err      = NULL;
     if (!g_file_get_contents(doc->filepath, &contents, &len, &err)) {
+        if (err_msg) *err_msg = g_strdup(err->message);
         g_error_free(err);
-        return;
+        return FALSE;
     }
     const char *enc_name = forced_enc
         ? forced_enc
@@ -259,10 +349,18 @@ static void reload_doc_from_disk_with_enc(NppDoc *doc, const char *forced_enc)
     sptr_t saved_column = sci_msg(doc->sci, SCI_GETCOLUMN, (uptr_t)saved_pos, 0);
     sptr_t saved_first  = sci_msg(doc->sci, SCI_GETFIRSTVISIBLELINE, 0, 0);
 
-    sci_msg(doc->sci, SCI_SETTEXT, 0, (sptr_t)utf8);
+    /* Length-aware insert (macOS EditorView.mm ~791: "SCI_ADDTEXT with
+     * explicit length — binary safe"): SETTEXT strlen()s its payload and
+     * truncates at the first NUL, silently dropping the rest of any
+     * binary / NUL-embedded file. CLEARALL + ADDTEXT carry the real
+     * byte count. Caret lands at the end; the restore below re-places it. */
+    sci_msg(doc->sci, SCI_CLEARALL, 0, 0);
+    sci_msg(doc->sci, SCI_ADDTEXT, (uptr_t)utf8_len, (sptr_t)utf8);
+    /* GAP-175 — the disk copy's line endings may have changed. */
+    sci_msg(doc->sci, SCI_SETEOLMODE, (uptr_t)editor_detect_eol(utf8, utf8_len), 0);
     sci_msg(doc->sci, SCI_SETSAVEPOINT, 0, 0);
     sci_msg(doc->sci, SCI_EMPTYUNDOBUFFER, 0, 0);
-    /* The SETTEXT above fired SCN_MODIFIED for every line — a reload is
+    /* The insert above fired SCN_MODIFIED for every line — a reload is
      * not a user edit; the margin must not turn solid yellow. */
     changehistory_clear(doc->sci);
 
@@ -281,21 +379,46 @@ static void reload_doc_from_disk_with_enc(NppDoc *doc, const char *forced_enc)
     lexer_apply_from_path(doc->sci, doc->filepath);
     gitgutter_update(doc->sci, doc->filepath);
 
-    int page = sci_page_num(doc->sci);
-    refresh_tab_label(page);
+    refresh_tab_label_for(doc->sci);
     statusbar_update_from_sci(doc->sci);
+    return TRUE;
 }
 
-static void reload_doc_from_disk(NppDoc *doc) {
-    reload_doc_from_disk_with_enc(doc, NULL);
+static gboolean reload_doc_from_disk(NppDoc *doc, char **err_msg) {
+    return reload_doc_from_disk_with_enc(doc, NULL, err_msg);
+}
+
+/* GAP-129 — a reload the user explicitly asked for that fails must say
+ * so once, instead of silently doing nothing (macOS ee43ced). */
+static void reload_failed_alert(NppDoc *doc, const char *why)
+{
+    /* GAP-183 (macOS 25ff5dd) — MacStrings 90455/90456 translations. */
+    char *base = g_path_get_basename(doc->filepath);
+    gchar *rf_title = g_strdup_printf(
+        i18n_translate("Could not reload \"%s\""), base);
+    GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(s_window),
+        GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
+        "%s", rf_title);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg), "%s",
+        why && *why ? why : i18n_translate("The file could not be read."));
+    g_free(rf_title);
+    g_free(base);
+    gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
 }
 
 void editor_reload_as(const char *encoding) {
     NppDoc *doc = editor_current_doc();
     if (!doc || !doc->filepath || !encoding) return;
-    reload_doc_from_disk_with_enc(doc, encoding);
+    char *why = NULL;
+    if (!reload_doc_from_disk_with_enc(doc, encoding, &why))
+        reload_failed_alert(doc, why);
+    g_free(why);
     main_sync_encoding_menu(encoding);
 }
+
+static void     file_changed_prompt(NppDoc *doc);          /* GAP-120 */
+static gboolean doc_tab_visible(NppDoc *doc);              /* GAP-120 */
 
 static void on_file_changed(GFileMonitor *mon, GFile *file, GFile *other,
                              GFileMonitorEvent event, gpointer user_data)
@@ -318,29 +441,160 @@ static void on_file_changed(GFileMonitor *mon, GFile *file, GFile *other,
     if (!g_prefs.file_auto_detect && !doc->monitoring)
         return;
 
+    /* GAP-129 (macOS ee43ced #296) — the user already chose to keep
+     * their version of this file. Do not ask again while those edits
+     * are still unsaved: a monitored file keeps growing, so every
+     * append would otherwise re-raise the same prompt with no answer
+     * that makes it stop. Saving or reloading clears the dirty flag
+     * and the next change event re-arms detection. */
+    if (doc->external_change_muted) {
+        if (doc->modified) return;
+        doc->external_change_muted = FALSE;
+    }
+
     /* Reload silently when this tab is monitoring (tail -f), or when
-     * "Update silently" is on and the buffer has no unsaved edits. Dirty
-     * buffers always fall through to the prompt so unsaved changes are
-     * never discarded silently. (Caret + viewport survive the reload —
-     * GAP-58.) */
-    if (doc->monitoring ||
-        (g_prefs.file_update_silently && !doc->modified)) {
-        reload_doc_from_disk(doc);
+     * "Update silently" is on — in BOTH cases only while the buffer has
+     * no unsaved edits (GAP-129: the monitoring arm used to bypass the
+     * dirty check, so a dirty tail -f tab was silently reloaded and the
+     * edits were unrecoverable — the reload replaces the text and empties
+     * the undo buffer). Dirty buffers fall through to the prompt. A
+     * failed silent read needs no special handling here: we are
+     * event-driven, so the next change event simply retries. (Caret +
+     * viewport survive the reload — GAP-58.) */
+    if ((doc->monitoring || g_prefs.file_update_silently) &&
+        !doc->modified) {
+        reload_doc_from_disk(doc, NULL);
         return;
     }
 
-    /* Only prompt when the window is focused or the tab is visible */
-    const char *basename = g_path_get_basename(doc->filepath);
+    /* GAP-120 (macOS 4f8f134 #281): never interrupt from the background.
+     * When the app is inactive or this tab is hidden, DEFER — mark the
+     * change pending and return. GFileMonitor won't re-fire on its own
+     * (unlike macOS's 1 s poll), so the pending flag is re-checked on
+     * window activation and on tab switches; repeated external changes
+     * while deferred coalesce into one prompt for free. The silent
+     * paths above deliberately stay live in the background. */
+    if (!s_window || !gtk_window_is_active(GTK_WINDOW(s_window)) ||
+        !doc_tab_visible(doc)) {
+        doc->external_change_pending = TRUE;
+        return;
+    }
+    doc->external_change_pending = FALSE;
+    file_changed_prompt(doc);
+}
+
+/* The actual "changed on disk" question — split out so the deferred
+ * re-check path (GAP-120) shows the identical dialog. */
+static void save_btn_label(char *out, size_t cap,
+                           const char *english, const char *fallback);
+
+static void file_changed_prompt(NppDoc *doc)
+{
+    /* GAP-183 (macOS 25ff5dd) — the bodies reuse the Windows
+     * DoReloadOrNot(AndLooseChange) messages via the GAP-182 aliases:
+     * human translations in ~95 languages. The English literals are
+     * those messages verbatim (english.xml), so English users see the
+     * same wording the fallback produces. A dirty buffer gets the
+     * lose-changes body and a "Keep My Version" button, clean buffers
+     * "Ignore" — the macOS split. */
+    char *basename = g_path_get_basename(doc->filepath);
+    gchar *title = g_strdup_printf(
+        i18n_translate("\"%s\" changed on disk"), basename);
+    gchar *body = g_strdup_printf(
+        i18n_translate(doc->modified
+            ? "\"%s\"\n\nThis file has been modified by another program.\n"
+              "Do you want to reload it and lose the changes made in Nextpad++?"
+            : "\"%s\"\n\nThis file has been modified by another program.\n"
+              "Do you want to reload it?"),
+        basename);
     GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(s_window),
         GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
-        "The file \"%s\" has been changed externally.\nReload it?", basename);
-    gtk_dialog_add_button(GTK_DIALOG(dlg), "_Reload", GTK_RESPONSE_YES);
-    gtk_dialog_add_button(GTK_DIALOG(dlg), "_Keep current", GTK_RESPONSE_NO);
+        "%s", title);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg),
+                                             "%s", body);
+    char b_reload[128], b_keep[128];
+    save_btn_label(b_reload, sizeof b_reload, "Reload", "_Reload");
+    save_btn_label(b_keep, sizeof b_keep,
+                   doc->modified ? "Keep My Version" : "Ignore",
+                   doc->modified ? "_Keep My Version" : "_Ignore");
+    if (g_getenv("NPP_I18N_DEBUG"))
+        g_message("[i18n] changed-on-disk title=[%s] body=[%.60s] "
+                  "buttons: %s | %s", title, body, b_reload, b_keep);
+    g_free(basename);
+    g_free(title);
+    g_free(body);
+    gtk_dialog_add_button(GTK_DIALOG(dlg), b_reload, GTK_RESPONSE_YES);
+    gtk_dialog_add_button(GTK_DIALOG(dlg), b_keep,   GTK_RESPONSE_NO);
     gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_YES);
 
-    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_YES)
-        reload_doc_from_disk(doc);
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_YES) {
+        /* GAP-129 — the user asked for this reload; a failure must say
+         * so once instead of silently doing nothing. */
+        char *why = NULL;
+        if (!reload_doc_from_disk(doc, &why))
+            reload_failed_alert(doc, why);
+        g_free(why);
+    } else {
+        /* GAP-129 — the user kept what is in the editor: mute further
+         * prompts until those edits are saved or discarded. A CLEAN
+         * buffer's "Keep current" never mutes (macOS rule) — the next
+         * change should ask again. */
+        doc->external_change_muted = doc->modified;
+    }
     gtk_widget_destroy(dlg);
+}
+
+/* GAP-120 — TRUE when the doc's tab is the visible page of ITS notebook
+ * (split panes are all on screen, so each notebook's current page counts). */
+static gboolean doc_tab_visible(NppDoc *doc)
+{
+    if (!doc || !doc->sci) return FALSE;
+    GtkWidget *nb = gtk_widget_get_ancestor(doc->sci, GTK_TYPE_NOTEBOOK);
+    if (!nb) return FALSE;
+    int cur = gtk_notebook_get_current_page(GTK_NOTEBOOK(nb));
+    if (cur < 0) return FALSE;
+    GtkWidget *page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(nb), cur);
+    return page &&
+           (page == doc->sci || gtk_widget_is_ancestor(doc->sci, page));
+}
+
+/* GAP-120 — deferred-prompt re-check, coalesced into one idle: runs after
+ * a window activation or a tab switch (an idle also steps past the
+ * switch-page emission, during which the notebook still reports the OLD
+ * current page). Consumes the pending flag only when the prompt really
+ * shows, exactly like macOS. */
+static guint s_pending_recheck_idle;
+
+static gboolean pending_recheck_cb(gpointer u)
+{
+    (void)u;
+    s_pending_recheck_idle = 0;
+    if (!s_window || !gtk_window_is_active(GTK_WINDOW(s_window)))
+        return G_SOURCE_REMOVE;
+    GPtrArray *docs = editor_all_docs();
+    for (guint i = 0; i < docs->len; i++) {
+        NppDoc *d = g_ptr_array_index(docs, i);
+        if (!d || !d->external_change_pending) continue;
+        if (!doc_tab_visible(d)) continue;
+        d->external_change_pending = FALSE;
+        file_changed_prompt(d);
+    }
+    g_ptr_array_free(docs, TRUE);
+    return G_SOURCE_REMOVE;
+}
+
+static void schedule_pending_recheck(void)
+{
+    if (!s_pending_recheck_idle)
+        s_pending_recheck_idle = g_idle_add(pending_recheck_cb, NULL);
+}
+
+static void on_window_active_changed(GObject *win, GParamSpec *pspec,
+                                     gpointer u)
+{
+    (void)pspec; (void)u;
+    if (gtk_window_is_active(GTK_WINDOW(win)))
+        schedule_pending_recheck();
 }
 
 static void filewatch_start(NppDoc *doc)
@@ -373,6 +627,16 @@ static void filewatch_stop(NppDoc *doc)
  * Resolved once at process start; cost when off is one int compare. */
 static gboolean s_rc_debug = FALSE;
 
+static void editor_show_context_menu(GtkWidget *w, double x, double y);
+
+/* GH #3 — reopen hook: an outside right-click that dismissed the menu
+ * lands back in this view; show a fresh menu there (spell suggestions
+ * are position-dependent, so it is rebuilt, not re-shown). */
+static void ctx_menu_reopen(double x, double y, gpointer user)
+{
+    editor_show_context_menu(user, x, y);
+}
+
 static void on_sci_button_press(GtkGestureClick *gesture, int n_press,
                                 double x, double y, gpointer d)
 {
@@ -391,7 +655,11 @@ static void on_sci_button_press(GtkGestureClick *gesture, int n_press,
         g_message("[rc] press btn=%u npress=%d @(%g,%g) on %s",
                   btn, n_press, x, y, G_OBJECT_TYPE_NAME(w));
     }
+    editor_show_context_menu(w, x, y);
+}
 
+static void editor_show_context_menu(GtkWidget *w, double x, double y)
+{
     /* P5 — editor context menu from contextMenu.xml + spell suggestions.
      * NppMenu is now backed by GtkPopoverMenu, which handles xdg-popup
      * grab semantics correctly. Pop synchronously — no defer needed. */
@@ -401,7 +669,29 @@ static void on_sci_button_press(GtkGestureClick *gesture, int n_press,
     int n = ctxmenu_append_scintilla(menu, app);
     if (s_rc_debug)
         g_message("[rc] built %d items", n);
-    npp_menu_popup_at(menu, w, x, y);
+    npp_menu_set_reopen(menu, w, ctx_menu_reopen, w);
+    /* GAP-169 (GH #3, Fedora 44 / GTK 4.22) — parent the popover to the
+     * TOPLEVEL, exactly like the tab context menu below. ScintillaView is
+     * a custom GtkScrollable that never calls gtk_popover_present() for
+     * foreign popovers; GTK ≥ 4.19 documents that a popover's parent
+     * "must support popover children" and 4.21/4.22 reworked gesture
+     * denial across phases — a popover hung off the editor widget is the
+     * one thing here that violates the documented contract. Translate the
+     * click into window space so it anchors at the same point. */
+    GtkWidget *popover_parent = w;
+    double px = x, py = y;
+    {
+        GtkRoot *root_widget = gtk_widget_get_root(w);
+        if (root_widget) {
+            graphene_point_t in = GRAPHENE_POINT_INIT((float)x, (float)y);
+            graphene_point_t out;
+            if (gtk_widget_compute_point(w, GTK_WIDGET(root_widget), &in, &out)) {
+                popover_parent = GTK_WIDGET(root_widget);
+                px = out.x; py = out.y;
+            }
+        }
+    }
+    npp_menu_popup_at(menu, popover_parent, px, py);
 }
 
 /* Editor zoom — Ctrl +/-/0 on the focused editor. A key controller (not a
@@ -445,6 +735,29 @@ static gboolean on_sci_colsel_key(GtkEventControllerKey *ctl, guint keyval,
 
     sptr_t mode = sci_msg(sci, SCI_GETSELECTIONMODE, 0, 0);
     if (mode != SC_SEL_RECTANGLE && mode != SC_SEL_THIN) return FALSE;
+
+    /* GAP-187 (macOS c16a676 #266) — a rectangular-extend command must
+     * never collapse the block it is extending, whatever key it happens
+     * to be bound to. The Alt test above covers only the stock
+     * Alt+Shift+arrow bindings; a shortcut reassigned in the Shortcut
+     * Mapper carries no Alt, so without this the selection collapsed on
+     * every press and the block could never grow past two lines.
+     * scintilla_view_command_for_key is gtk4 patch 0018 — it shares its
+     * translation path with the backend's key handler. */
+    switch (scintilla_view_command_for_key(SCINTILLA(sci), keyval, state)) {
+    case SCI_LINEDOWNRECTEXTEND:
+    case SCI_LINEUPRECTEXTEND:
+    case SCI_CHARLEFTRECTEXTEND:
+    case SCI_CHARRIGHTRECTEXTEND:
+    case SCI_HOMERECTEXTEND:
+    case SCI_VCHOMERECTEXTEND:
+    case SCI_LINEENDRECTEXTEND:
+    case SCI_PAGEUPRECTEXTEND:
+    case SCI_PAGEDOWNRECTEXTEND:
+        return FALSE;
+    default:
+        break;
+    }
 
     sci_msg(sci, SCI_SETSELECTIONMODE, SC_SEL_STREAM, 0);
     sci_msg(sci, SCI_SETSELECTIONMODE, SC_SEL_STREAM, 0);
@@ -522,15 +835,18 @@ static gsize link_trim_trailing(const char *text, gsize start, gsize end)
     return end;
 }
 
+/* GAP-148 — main.c owns the per-widget large-file gate lookup. Declared here,
+ * above its first use: it was previously declared several hundred lines
+ * further down, so this call compiled as an implicit declaration — a warning
+ * on GCC 13, a hard error from GCC 14 on. */
+gboolean main_large_file_allows(GtkWidget *sci, const char *feature);
+
 static gboolean link_gating_off(GtkWidget *sci)
 {
     if (!g_prefs.clickable_link_enable) return TRUE;
-    /* Large-file gate (pre-existing pref pair). */
-    if (g_prefs.large_file_enabled && !g_prefs.large_file_allow_url_click) {
-        sptr_t len = sci_msg(sci, SCI_GETLENGTH, 0, 0);
-        if (len > (sptr_t)g_prefs.large_file_size_mb * 1024 * 1024)
-            return TRUE;
-    }
+    /* GAP-148 — the per-widget large-file marking governs (before, this
+     * re-derived size from the live buffer; now every open path marks). */
+    if (!main_large_file_allows(sci, "urlclick")) return TRUE;
     return FALSE;
 }
 
@@ -642,6 +958,102 @@ void editor_refresh_clickable_links(void)
 
 /* Plain double-click on a marked range opens the URL. Returns TRUE when
  * handled (macOS collapses the word selection Scintilla made first). */
+/* GAP-147 — Ctrl+double-click selection between the configured Open /
+ * Close delimiters (macOS _handleDelimiterDoubleClick, itself a port of
+ * Windows NppNotification.cpp:218-369). Plain double-click falls through
+ * to Scintilla's native word select. Entire-document mode scans the
+ * zero-copy SCI_GETCHARACTERPOINTER buffer (held only for this
+ * synchronous scan); single-line mode copies the line. Same-delimiter
+ * pairs (e.g. ") scan outward with backslash-escape awareness; distinct
+ * pairs use a stack scan picking the innermost pair bracketing the
+ * click. The selection is set with SCI_SETSEL — with Ctrl held,
+ * Scintilla ADDS the clicked word as an extra selection, and only
+ * SETSEL collapses that multi-selection back to the single range. */
+static void delimiter_double_click(GtkWidget *sci, sptr_t click_abs,
+                                   int modifiers)
+{
+    if (modifiers != SCMOD_CTRL) return;
+
+    const char open_ch  = g_prefs.delim_open[0]  ? g_prefs.delim_open[0]  : '(';
+    const char close_ch = g_prefs.delim_close[0] ? g_prefs.delim_close[0] : ')';
+    /* Single-byte ASCII only — a multi-byte UTF-8 delimiter cannot be
+     * matched byte-by-byte (macOS rejects the same way). */
+    if ((guchar)open_ch > 0x7E || (guchar)close_ch > 0x7E) return;
+
+    if (click_abs < 0) click_abs = sci_msg(sci, SCI_GETCURRENTPOS, 0, 0);
+    if (click_abs < 0) return;
+
+    const char *buf = NULL;
+    char  *line_copy  = NULL;
+    sptr_t buf_len    = 0;
+    sptr_t line_start = 0;   /* absolute offset of buf[0] */
+    sptr_t click_rel;
+
+    if (g_prefs.delim_entire_doc) {
+        buf_len = sci_msg(sci, SCI_GETLENGTH, 0, 0);
+        if (buf_len <= 0) return;
+        buf = (const char *)sci_msg(sci, SCI_GETCHARACTERPOINTER, 0, 0);
+        if (!buf) return;
+        click_rel = click_abs;
+    } else {
+        sptr_t line     = sci_msg(sci, SCI_LINEFROMPOSITION, (uptr_t)click_abs, 0);
+        sptr_t line_len = sci_msg(sci, SCI_LINELENGTH, (uptr_t)line, 0);
+        if (line_len <= 0) return;
+        line_copy = g_malloc((gsize)line_len + 1);
+        sci_msg(sci, SCI_GETLINE, (uptr_t)line, (sptr_t)line_copy);
+        line_copy[line_len] = '\0';
+        buf        = line_copy;
+        buf_len    = line_len;
+        line_start = sci_msg(sci, SCI_POSITIONFROMLINE, (uptr_t)line, 0);
+        click_rel  = click_abs - line_start;
+    }
+
+    if (click_rel < 0 || click_rel >= buf_len) { g_free(line_copy); return; }
+
+    sptr_t leftmost = -1, rightmost = -1;
+
+    if (open_ch == close_ch) {
+        for (sptr_t i = click_rel; i >= 0; --i) {
+            if (buf[i] == open_ch) {
+                if (open_ch == '"' && i > 0 && buf[i - 1] == '\\') continue;
+                leftmost = i;
+                break;
+            }
+        }
+        if (leftmost < 0) { g_free(line_copy); return; }
+        for (sptr_t i = click_rel; i < buf_len; ++i) {
+            if (buf[i] == close_ch) {
+                if (close_ch == '"' && i > 0 && buf[i - 1] == '\\') continue;
+                rightmost = i;
+                break;
+            }
+        }
+    } else {
+        GArray *opens = g_array_sized_new(FALSE, FALSE, sizeof(sptr_t), 64);
+        for (sptr_t i = 0; i < buf_len; ++i) {
+            if (buf[i] == open_ch) {
+                g_array_append_val(opens, i);
+            } else if (buf[i] == close_ch && opens->len) {
+                sptr_t opener = g_array_index(opens, sptr_t, opens->len - 1);
+                g_array_set_size(opens, opens->len - 1);
+                if (opener <= click_rel && i >= click_rel &&
+                    (leftmost < 0 || opener > leftmost)) {
+                    leftmost  = opener;
+                    rightmost = i;
+                }
+            }
+        }
+        g_array_free(opens, TRUE);
+    }
+    g_free(line_copy);
+
+    if (leftmost < 0 || rightmost < 0) return;
+
+    /* Content between the delimiters, exclusive. */
+    sci_msg(sci, SCI_SETSEL, (uptr_t)(line_start + leftmost + 1),
+            line_start + rightmost);
+}
+
 static gboolean link_double_click(GtkWidget *sci, sptr_t pos, int modifiers)
 {
     if (modifiers != 0) return FALSE;          /* plain double-click only */
@@ -681,12 +1093,188 @@ static void on_sci_focus_enter(GtkEventControllerFocus *fc, gpointer data)
     if (nb) s_active_notebook = GTK_WIDGET(nb);
 }
 
+/* GAP-164 — see setup_sci: veto file drags on Scintilla's own drop target. */
+static gboolean on_sci_drop_accept(GtkDropTarget *t, GdkDrop *drop, gpointer u)
+{
+    (void)t; (void)u;
+    GdkContentFormats *f = gdk_drop_get_formats(drop);
+    return !(f && gdk_content_formats_contain_mime_type(f, "text/uri-list"));
+}
+
+/* GAP-165 — forward decl; body lives next to editor_apply_prefs. */
+static void apply_prefs_to_view(GtkWidget *sci, gboolean cjk_flip);
+
+/* GAP-146 — effective word-character set (macOS
+ * applyWordCharsFromDefaults, EditorView.mm:2961). Stock Scintilla
+ * list (queried once from a fresh view, before any SETWORDCHARS ran)
+ * plus the user's extra chars, printable-ASCII only and de-duplicated
+ * (Windows addCustomWordChars semantics). Drives double-click select,
+ * word navigation, whole-word find and the autocomplete scan. */
+static const char *default_word_chars(GtkWidget *sci)
+{
+    static char *cached = NULL;
+    if (cached) return cached;
+    sptr_t len = sci_msg(sci, SCI_GETWORDCHARS, 0, 0);
+    if (len > 0 && len < 512) {
+        cached = g_malloc((gsize)len + 1);
+        sci_msg(sci, SCI_GETWORDCHARS, 0, (sptr_t)cached);
+        cached[len] = '\0';
+        return cached;
+    }
+    cached = g_strdup("abcdefghijklmnopqrstuvwxyz"
+                      "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+    return cached;
+}
+
+static void apply_word_chars(GtkWidget *sci)
+{
+    const char *stock = default_word_chars(sci);
+    if (g_prefs.word_chars_use_default || !g_prefs.word_chars[0]) {
+        sci_msg(sci, SCI_SETWORDCHARS, 0, (sptr_t)stock);
+        return;
+    }
+    GString *combined = g_string_new(stock);
+    for (const char *p = g_prefs.word_chars; *p; p++) {
+        if ((guchar)*p < 0x20 || (guchar)*p > 0x7E) continue;
+        if (!strchr(combined->str, *p))
+            g_string_append_c(combined, *p);
+    }
+    sci_msg(sci, SCI_SETWORDCHARS, 0, (sptr_t)combined->str);
+    g_string_free(combined, TRUE);
+}
+
+/* GAP-149 — dynamic line-number margin (macOS recomputeLineNumberMargin,
+ * EditorView.mm:2680). Measures "_<linecount>" in STYLE_LINENUMBER via
+ * SCI_TEXTWIDTH (post-zoom pixels; ~µs) and refits margin 0, min 30 px.
+ * The digit count is cached per widget so the per-edit fast path below
+ * is one SCI_GETLINECOUNT + an int compare on the common path; the real
+ * refit only runs when the count crosses a power-of-ten boundary. */
+static int ln_digits(sptr_t n)
+{
+    int d = 1;
+    while (n >= 10) { n /= 10; d++; }
+    return d;
+}
+
+static void recompute_line_margin(GtkWidget *sci)
+{
+    if (!sci) return;
+    if (!g_prefs.show_line_numbers || !g_prefs.line_num_dyn_width) return;
+    sptr_t lc = sci_msg(sci, SCI_GETLINECOUNT, 0, 0);
+    char measure[24];
+    g_snprintf(measure, sizeof measure, "_%ld", (long)lc);
+    sptr_t w = sci_msg(sci, SCI_TEXTWIDTH, STYLE_LINENUMBER,
+                       (sptr_t)measure);
+    if (w < 30) w = 30;
+    sci_msg(sci, SCI_SETMARGINWIDTHN, 0, w);
+    g_object_set_data(G_OBJECT(sci), "npp-ln-digits",
+                      GINT_TO_POINTER(ln_digits(lc)));
+}
+
+static void maintain_line_margin_on_edit(GtkWidget *sci)
+{
+    if (!g_prefs.show_line_numbers || !g_prefs.line_num_dyn_width) return;
+    int digits = ln_digits(sci_msg(sci, SCI_GETLINECOUNT, 0, 0));
+    if (digits == GPOINTER_TO_INT(
+            g_object_get_data(G_OBJECT(sci), "npp-ln-digits")))
+        return;   /* margin already fits — O(1) exit */
+    recompute_line_margin(sci);
+}
+
+/* GAP-155 — View â Hide Lines (macOS EditorView.mm:7531-7599, itself a
+ * port of Windows NPP). Hidden ranges get a green â¶ marker on the visible
+ * line BEFORE the range and a green â on the line AFTER; clicking either
+ * in the bookmark margin unhides that block (tried before the bookmark
+ * toggle). The 8x8 triangle images are generated once. */
+static void hide_lines_define_markers(GtkWidget *sci)
+{
+    static unsigned char begin_img[8 * 8 * 4], end_img[8 * 8 * 4];
+    static gboolean built = FALSE;
+    if (!built) {
+        for (int y = 0; y < 8; y++) {
+            int dist = MIN(y, 7 - y);       /* 0 at edges, 3 in middle */
+            for (int x = 0; x < 8; x++) {
+                unsigned char *b = begin_img + (y * 8 + x) * 4;
+                unsigned char *e = end_img   + (y * 8 + x) * 4;
+                /* â¶: vertical left edge, apex right; â mirrored.
+                 * Hide-lines green from the macOS/Windows icons. */
+                b[0] = 0x3A; b[1] = 0x96; b[2] = 0x63;
+                b[3] = (x <= 2 * dist + 1) ? 0xFF : 0x00;
+                e[0] = 0x3A; e[1] = 0x96; e[2] = 0x63;
+                e[3] = (x >= 6 - 2 * dist) ? 0xFF : 0x00;
+            }
+        }
+        built = TRUE;
+    }
+    sci_msg(sci, SCI_RGBAIMAGESETWIDTH,  8, 0);
+    sci_msg(sci, SCI_RGBAIMAGESETHEIGHT, 8, 0);
+    sci_msg(sci, SCI_RGBAIMAGESETSCALE, 100, 0);
+    sci_msg(sci, SCI_MARKERDEFINERGBAIMAGE, SC_MARKNUM_HIDELINES_BEGIN,
+            (sptr_t)begin_img);
+    sci_msg(sci, SCI_MARKERDEFINERGBAIMAGE, SC_MARKNUM_HIDELINES_END,
+            (sptr_t)end_img);
+}
+
+void editor_hide_lines_selection(GtkWidget *sci)
+{
+    if (!sci) return;
+    sptr_t l0 = sci_msg(sci, SCI_LINEFROMPOSITION,
+                        (uptr_t)sci_msg(sci, SCI_GETSELECTIONSTART, 0, 0), 0);
+    sptr_t l1 = sci_msg(sci, SCI_LINEFROMPOSITION,
+                        (uptr_t)sci_msg(sci, SCI_GETSELECTIONEND, 0, 0), 0);
+    sptr_t count = sci_msg(sci, SCI_GETLINECOUNT, 0, 0);
+    /* The first and last line can't be hidden â the boundary markers
+     * need a visible line on each side (macOS clamps identically). */
+    if (l0 <= 0) l0 = 1;
+    if (l1 >= count - 1) l1 = count - 2;
+    if (l0 > l1) return;
+    sptr_t mb = l0 - 1, me = l1 + 1;
+    /* Remove any conflicting markers in or around the range. */
+    for (sptr_t i = mb; i <= me; i++) {
+        sci_msg(sci, SCI_MARKERDELETE, (uptr_t)i, SC_MARKNUM_HIDELINES_BEGIN);
+        sci_msg(sci, SCI_MARKERDELETE, (uptr_t)i, SC_MARKNUM_HIDELINES_END);
+    }
+    sci_msg(sci, SCI_MARKERADD, (uptr_t)mb, SC_MARKNUM_HIDELINES_BEGIN);
+    sci_msg(sci, SCI_MARKERADD, (uptr_t)me, SC_MARKNUM_HIDELINES_END);
+    sci_msg(sci, SCI_HIDELINES, (uptr_t)l0, l1);
+}
+
+gboolean editor_unhide_at_line(GtkWidget *sci, int line)
+{
+    sptr_t mask = sci_msg(sci, SCI_MARKERGET, (uptr_t)line, 0);
+    gboolean has_b = (mask & (1 << SC_MARKNUM_HIDELINES_BEGIN)) != 0;
+    gboolean has_e = (mask & (1 << SC_MARKNUM_HIDELINES_END)) != 0;
+    if (!has_b && !has_e) return FALSE;
+
+    sptr_t begin = -1, end = -1;
+    if (has_b) {
+        begin = line;
+        sptr_t count = sci_msg(sci, SCI_GETLINECOUNT, 0, 0);
+        for (sptr_t i = line + 1; i < count; i++)
+            if (sci_msg(sci, SCI_MARKERGET, (uptr_t)i, 0) &
+                (1 << SC_MARKNUM_HIDELINES_END)) { end = i; break; }
+    } else {
+        end = line;
+        for (sptr_t i = line - 1; i >= 0; i--)
+            if (sci_msg(sci, SCI_MARKERGET, (uptr_t)i, 0) &
+                (1 << SC_MARKNUM_HIDELINES_BEGIN)) { begin = i; break; }
+    }
+    if (begin < 0 || end < 0 || end <= begin) return FALSE;
+
+    sci_msg(sci, SCI_SHOWLINES, (uptr_t)(begin + 1), end - 1);
+    sci_msg(sci, SCI_MARKERDELETE, (uptr_t)begin, SC_MARKNUM_HIDELINES_BEGIN);
+    sci_msg(sci, SCI_MARKERDELETE, (uptr_t)end,   SC_MARKNUM_HIDELINES_END);
+    return TRUE;
+}
+
 static void setup_sci(GtkWidget *sci)
 {
     sci_msg(sci, SCI_SETCODEPAGE,     SC_CP_UTF8, 0);
+    apply_word_chars(sci);   /* GAP-146 — before any user interaction */
     /* Margin 0: line numbers */
     sci_msg(sci, SCI_SETMARGINTYPE,      0, SC_MARGIN_NUMBER);
     sci_msg(sci, SCI_SETMARGINWIDTHN,    0, 44);
+    recompute_line_margin(sci);   /* GAP-149 — dyn width from the start */
     /* Margin 1: bookmarks. Width follows the show_bookmark_margin pref
      * (default TRUE) so the bookmark slot is visible on every new doc —
      * matches macOS, where the margin is always shown. */
@@ -704,10 +1292,20 @@ static void setup_sci(GtkWidget *sci)
      * Colours use the macOS bookmark palette: fill #5878D0, rim #1B3BBD.
      * Scintilla packs colours 0xBBGGRR, so RGB bytes are reversed. */
     sci_msg(sci, SCI_SETMARGINWIDTHN,    1, g_prefs.show_bookmark_margin ? 9 : 0);
-    sci_msg(sci, SCI_SETMARGINMASKN,     1, (sptr_t)(1 << SC_MARKNUM_BOOKMARK));
+    sci_msg(sci, SCI_SETMARGINMASKN,     1,
+            (sptr_t)((1 << SC_MARKNUM_BOOKMARK) |
+                     (1 << SC_MARKNUM_HIDELINES_BEGIN) |
+                     (1 << SC_MARKNUM_HIDELINES_END)));
     sci_msg(sci, SCI_MARKERDEFINE,  SC_MARKNUM_BOOKMARK, SC_MARK_CIRCLE);
     sci_msg(sci, SCI_MARKERSETBACK, SC_MARKNUM_BOOKMARK, 0xD07858); /* #5878D0 fill */
     sci_msg(sci, SCI_MARKERSETFORE, SC_MARKNUM_BOOKMARK, 0xBD3B1B); /* #1B3BBD rim  */
+    /* GAP-155 — hide-lines boundary arrows + green hidden-line rule.
+     * macOS/Windows use 14 px RGBA icons in a 14/16 px margin; our
+     * bookmark margin is deliberately 9 px (see above), so 8x8 green
+     * triangles are generated instead. */
+    hide_lines_define_markers(sci);
+    sci_msg(sci, SCI_SETELEMENTCOLOUR, SC_ELEMENT_HIDDEN_LINE,
+            (sptr_t)0xFF77CC77); /* RGB 0x77CC77, matches macOS/Windows */
     /* Margin 2: fold — box +/- tree markers */
     sci_msg(sci, SCI_SETMARGINTYPE,      2, SC_MARGIN_SYMBOL);
     sci_msg(sci, SCI_SETMARGINSENSITIVE, 2, 1);
@@ -739,8 +1337,14 @@ static void setup_sci(GtkWidget *sci)
     sci_msg(sci, SCI_INDICSETSTYLE, INCR_INDICATOR, INDIC_ROUNDBOX);
     sci_msg(sci, SCI_INDICSETFORE,  INCR_INDICATOR, 0x00CC44); /* BGR green */
     sci_msg(sci, SCI_INDICSETALPHA, INCR_INDICATOR, 130);
+    /* GAP-166 (GH #5) — rectangular-selection virtual space is always on
+     * (Alt-drag column selections extend past line ends); user-accessible
+     * virtual space only when the pref says so. macOS EditorView.mm
+     * applyPreferencesFromDefaults, verbatim. Was unconditional here, so
+     * every new tab came up with virtual space regardless of the pref. */
     sci_msg(sci, SCI_SETVIRTUALSPACEOPTIONS,
-            SCVS_RECTANGULARSELECTION | SCVS_USERACCESSIBLE, 0);
+            SCVS_RECTANGULARSELECTION |
+            (g_prefs.virtual_space ? SCVS_USERACCESSIBLE : 0), 0);
     sci_msg(sci, SCI_SETMULTIPLESELECTION,         1, 0);
     sci_msg(sci, SCI_SETADDITIONALSELECTIONTYPING, 1, 0);
     sci_msg(sci, SCI_SETMULTIPASTE,  SC_MULTIPASTE_EACH, 0);
@@ -748,10 +1352,12 @@ static void setup_sci(GtkWidget *sci)
     /* P17 — match macOS Scintilla setup.
      *  SCI_SETACCESSIBILITY=1     — expose Scintilla to assistive tech.
      *  SCI_AUTOCSETMAXWIDTH=80    — cap autocomplete popup width.
-     *  SCI_SETBIDIRECTIONAL       — try R2L (LTR fallback if unsupported). */
+     * (An old line here sent SETBIDIRECTIONAL R2L "as a probe" — inert
+     * while the backend ignored the message, but patch 0016 made it
+     * real and every view started right-aligned. Direction is owned by
+     * editor_set_text_direction, GAP-153.) */
     sci_msg(sci, SCI_SETACCESSIBILITY, SC_ACCESSIBILITY_ENABLED, 0);
     sci_msg(sci, SCI_AUTOCSETMAXWIDTH, 80, 0);
-    sci_msg(sci, SCI_SETBIDIRECTIONAL, SC_BIDIRECTIONAL_R2L, 0);
     sci_msg(sci, SCI_SETTABWIDTH,        (uptr_t)g_prefs.tab_width,  0);
     sci_msg(sci, SCI_SETUSETABS,         (uptr_t)g_prefs.use_tabs,   0);
     sci_msg(sci, SCI_SETCARETLINEVISIBLE,(uptr_t)g_prefs.highlight_current_line, 0);
@@ -828,6 +1434,33 @@ static void setup_sci(GtkWidget *sci)
         g_signal_connect(fc, "enter", G_CALLBACK(on_sci_focus_enter), sci);
         gtk_widget_add_controller(sci, fc);
     }
+    {
+        /* GAP-164 (GH #1) — the vendored ScintillaGTK registers its own
+         * GtkDropTarget accepting G_TYPE_STRING, and GDK advertises
+         * text/plain for a GdkFileList drag, so a file dropped on the
+         * editor body was inserted as its path instead of opened. Same
+         * fix as macOS EditorView.mm (strips the file flavours from the
+         * Scintilla content view): refuse any drag that carries
+         * text/uri-list here, so it bubbles to the window's file-list
+         * target (main.c) and no insertion caret is painted meanwhile. */
+        GListModel *ctls = gtk_widget_observe_controllers(sci);
+        guint n = g_list_model_get_n_items(ctls);
+        for (guint k = 0; k < n; k++) {
+            GtkEventController *c = g_list_model_get_item(ctls, k);
+            if (GTK_IS_DROP_TARGET(c))
+                g_signal_connect(c, "accept",
+                                 G_CALLBACK(on_sci_drop_accept), NULL);
+            g_object_unref(c);
+        }
+        g_object_unref(ctls);
+    }
+    /* GAP-165 — every persisted per-view pref is applied to the NEW view
+     * here (macOS applyPreferencesFromDefaults runs at editor creation).
+     * Before this, editor_apply_prefs() ran only from the Preferences
+     * dialog, so word wrap / indent guides / whitespace / line numbers /
+     * virtual space were all dead after a restart until the user opened
+     * Preferences. Not the global pass: no cjk re-layout, no menu sync. */
+    apply_prefs_to_view(sci, FALSE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1246,6 +1879,32 @@ static void on_page_removed(GtkNotebook *nb, GtkWidget *child, guint page,
         g_idle_add(strip_remove_child_idle, g_object_ref(par));
 }
 
+/* GAP-124 (macOS 4bec481): drag-reordering a tab updated the tab bar but
+ * left the Document List stale until the next buffer activation. GTK
+ * emits "page-reordered" once per SWAP while the drag is in flight, so
+ * the refresh is coalesced into a single idle turn — the same shape as
+ * macOS coalescing its per-swap tabManagerDidReorderTabs: callbacks.
+ * (Command moves and the pin shuffle also pass through
+ * gtk_notebook_reorder_child and already refresh directly; the extra
+ * coalesced refresh is harmless.) */
+static guint s_reorder_refresh_idle = 0;
+
+static gboolean reorder_refresh_idle_cb(gpointer u)
+{
+    (void)u;
+    s_reorder_refresh_idle = 0;
+    main_doclist_refresh();
+    return G_SOURCE_REMOVE;
+}
+
+static void on_any_page_reordered(GtkNotebook *nb, GtkWidget *child,
+                                  guint page, gpointer u)
+{
+    (void)nb; (void)child; (void)page; (void)u;
+    if (!s_reorder_refresh_idle)
+        s_reorder_refresh_idle = g_idle_add(reorder_refresh_idle_cb, NULL);
+}
+
 static void on_page_reordered(GtkNotebook *nb, GtkWidget *child, guint page,
                               gpointer u)
 {
@@ -1293,6 +1952,12 @@ static void tabstrip_host_page(int page, gboolean in_strip)
             gtk_notebook_set_tab_label(GTK_NOTEBOOK(s_notebook), pagew,
                                        gtk_label_new(""));
         gtk_flow_box_insert(GTK_FLOW_BOX(s_tabstrip), box, page);
+        /* A page appended while show-tabs is OFF hands us a tab label
+         * GtkNotebook has already hidden; moved as-is it becomes a 9px
+         * empty sliver in the strip (the "broken tab bar until you
+         * toggle the pref" report, 2026-08-13). The strip is its own
+         * host now — visibility there is ours to assert. */
+        gtk_widget_set_visible(box, TRUE);
         GtkWidget *child = gtk_widget_get_parent(box);
         gtk_widget_add_css_class(child, "npp-strip-tab");
     } else {
@@ -1304,6 +1969,12 @@ static void tabstrip_host_page(int page, gboolean in_strip)
     g_object_unref(box);
     /* Re-anchor the colour class on the new host node. */
     editor_apply_tab_color(sci);
+    /* Keep the strip's own visibility in step: sync() only runs on the
+     * pref toggle and at construction (0 or 1 pages), so pages opened
+     * later — a restored session, File▸Open — must re-assert it. */
+    if (s_tabstrip)
+        gtk_widget_set_visible(s_tabstrip, tabstrip_active() &&
+            gtk_notebook_get_n_pages(GTK_NOTEBOOK(s_notebook)) > 0);
 }
 
 /* Rebuild strip membership to match the pref (live toggle + startup). */
@@ -1361,10 +2032,7 @@ void editor_refresh_all_tab_labels(void)
     GPtrArray *docs = editor_all_docs();
     for (guint i = 0; i < docs->len; i++) {
         NppDoc *d = g_ptr_array_index(docs, i);
-        if (d && d->sci) {
-            int page = sci_page_num(d->sci);
-            if (page >= 0) refresh_tab_label(page);
-        }
+        if (d && d->sci) refresh_tab_label_for(d->sci);
     }
     g_ptr_array_free(docs, TRUE);
 }
@@ -1487,9 +2155,15 @@ static GtkWidget *make_tab_label(NppDoc *doc, GtkWidget *sci)
     return box;
 }
 
-static void refresh_tab_label(int page)
+/* GAP-168 (macOS 7d72ca2 #321) — refresh THIS view's tab label. The old
+ * page-indexed version resolved the index against the PRIMARY notebook,
+ * while every caller passed the index inside the view's OWN notebook, so
+ * a doc in a split view repainted the primary's tab at the same index
+ * (wrong doc, or nothing) and its own label stayed stale — the modified
+ * floppy after Save/edit, Save-As names, renames. The label widgets are
+ * stored per-sci, so no notebook lookup is needed at all. */
+static void refresh_tab_label_for(GtkWidget *sci)
 {
-    GtkWidget *sci = sci_of_page(page);
     if (!sci) return;
     NppDoc *doc = doc_of_sci(sci);
     GtkWidget *label = g_object_get_data(G_OBJECT(sci), "tab-label");
@@ -1564,6 +2238,105 @@ void editor_refresh_tab_chrome(void)
      * new-theme texture too. */
     main_doclist_refresh();
 }
+
+/* ── GAP-153 — text direction (macOS EditorView setTextDirectionRTL/LTR).
+ * Scintilla patch 0016 gives the GTK backend the macOS port's R2L
+ * model: SETBIDIRECTIONAL is stored and EditView right-aligns every
+ * line (short lines offset right, long overflow left) with matching
+ * caret drawing and click mapping — the same partial RTL macOS ships
+ * (its own core hack; full per-glyph bidi is Win32-only upstream).
+ * The per-widget flag remains the app-side source of truth. The
+ * PORTABLE halves live here: 10 mirrored arrow/word key bindings and
+ * forced word wrap while RTL (with restore). NOTE the macOS key table
+ * uses 300/301, which are SCK_DOWN/SCK_UP — an upstream bug; the real
+ * left/right codes 302/303 are used. Cocoa's margin-side flip has no
+ * GTK equivalent (margins live inside the widget) — residual. */
+
+static void apply_rtl_keys(GtkWidget *sci, gboolean rtl)
+{
+    static const struct { int key, mod, cmd_l, cmd_r; } b[] = {
+        { SCK_LEFT,  0,                        SCI_CHARLEFT,        SCI_CHARRIGHT },
+        { SCK_RIGHT, 0,                        SCI_CHARRIGHT,       SCI_CHARLEFT },
+        { SCK_LEFT,  SCMOD_SHIFT,              SCI_CHARLEFTEXTEND,  SCI_CHARRIGHTEXTEND },
+        { SCK_RIGHT, SCMOD_SHIFT,              SCI_CHARRIGHTEXTEND, SCI_CHARLEFTEXTEND },
+        { SCK_LEFT,  SCMOD_CTRL,               SCI_WORDLEFT,        SCI_WORDRIGHT },
+        { SCK_RIGHT, SCMOD_CTRL,               SCI_WORDRIGHT,       SCI_WORDLEFT },
+        { SCK_LEFT,  SCMOD_CTRL | SCMOD_SHIFT, SCI_WORDLEFTEXTEND,  SCI_WORDRIGHTEXTEND },
+        { SCK_RIGHT, SCMOD_CTRL | SCMOD_SHIFT, SCI_WORDRIGHTEXTEND, SCI_WORDLEFTEXTEND },
+        { SCK_LEFT,  SCMOD_SHIFT | SCMOD_ALT,  SCI_WORDLEFTEND,     SCI_WORDRIGHTEND },
+        { SCK_RIGHT, SCMOD_SHIFT | SCMOD_ALT,  SCI_WORDRIGHTEND,    SCI_WORDLEFTEND },
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(b); i++) {
+        int keydef = b[i].key + (b[i].mod << 16);
+        sci_msg(sci, SCI_ASSIGNCMDKEY, (uptr_t)keydef,
+                rtl ? b[i].cmd_r : b[i].cmd_l);
+    }
+}
+
+gboolean editor_text_direction_rtl(GtkWidget *sci)
+{
+    return sci && g_object_get_data(G_OBJECT(sci), "npp-rtl") != NULL;
+}
+
+void editor_set_text_direction(GtkWidget *sci, gboolean rtl)
+{
+    if (!sci) return;
+    gboolean was_rtl = editor_text_direction_rtl(sci);
+    sci_msg(sci, SCI_SETBIDIRECTIONAL,
+            rtl ? SC_BIDIRECTIONAL_R2L : SC_BIDIRECTIONAL_DISABLED, 0);
+    apply_rtl_keys(sci, rtl);
+
+    if (rtl && !was_rtl) {
+        /* Force word wrap in RTL (horizontal scroll is unusable there);
+         * remember the prior mode for the LTR restore. Stored +1 so
+         * "unset" is distinguishable from SC_WRAP_NONE. */
+        int wrap = (int)sci_msg(sci, SCI_GETWRAPMODE, 0, 0);
+        g_object_set_data(G_OBJECT(sci), "npp-rtl-wrap0",
+                          GINT_TO_POINTER(wrap + 1));
+        if (wrap == SC_WRAP_NONE)
+            sci_msg(sci, SCI_SETWRAPMODE, SC_WRAP_WORD, 0);
+    } else if (!rtl && was_rtl) {
+        int saved = GPOINTER_TO_INT(
+            g_object_get_data(G_OBJECT(sci), "npp-rtl-wrap0")) - 1;
+        if (saved == SC_WRAP_NONE)
+            sci_msg(sci, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
+        g_object_set_data(G_OBJECT(sci), "npp-rtl-wrap0", NULL);
+    }
+    g_object_set_data(G_OBJECT(sci), "npp-rtl",
+                      GINT_TO_POINTER(rtl ? 1 : 0));
+}
+
+/* GAP-154 — chrome override for Post-It / Distraction Free: hide the
+ * tab bar entirely, or restore it to its pref-driven state (macOS #183
+ * rule: restore honours the hide-tab-bar pref and the tabstrip mode,
+ * never force-shows). */
+void editor_set_tab_bar_hidden_override(gboolean hide)
+{
+    GtkWidget *nbs[3] = { s_notebook, s_notebook_v, s_notebook_h };
+    if (hide) {
+        for (int i = 0; i < 3; i++)
+            if (nbs[i])
+                gtk_notebook_set_show_tabs(GTK_NOTEBOOK(nbs[i]), FALSE);
+        if (s_tabstrip) gtk_widget_set_visible(s_tabstrip, FALSE);
+    } else {
+        gboolean strip = tabstrip_active();
+        if (s_notebook)
+            gtk_notebook_set_show_tabs(GTK_NOTEBOOK(s_notebook),
+                                       !strip && !g_prefs.hide_tab_bar);
+        for (int i = 1; i < 3; i++)
+            if (nbs[i])
+                gtk_notebook_set_show_tabs(GTK_NOTEBOOK(nbs[i]),
+                                           !g_prefs.hide_tab_bar);
+        if (s_tabstrip)
+            gtk_widget_set_visible(s_tabstrip, strip &&
+                gtk_notebook_get_n_pages(GTK_NOTEBOOK(s_notebook)) > 0);
+    }
+}
+
+/* GAP-152 — exported wrapper: main.c's main_refresh_title (the
+ * "Show full path in title" live-apply hook) delegates here. */
+void editor_update_window_title(void);
+void editor_update_window_title(void) { update_window_title(); }
 
 static void update_window_title(void)
 {
@@ -1784,6 +2557,283 @@ void editor_auto_insert_on_char(GtkWidget *sci, int ch)
     g_array_append_val(ai_track(sci), t);
 }
 
+/* ================================================================== */
+/* GAP-133 — maintainIndentation (macOS EditorView.mm:4690-4920 /      */
+/* Windows NPP maintainIndentation), replacing the old inline block    */
+/* whose advanced gate `auto_indent >= AUTO_INDENT_BASIC + 1` (== 3)   */
+/* could never match a legal mode (0/1/2) — every setting, including   */
+/* the DEFAULT Advanced, silently degraded to copy-previous-indent.    */
+/* ================================================================== */
+
+#ifndef SCE_P_OPERATOR
+#define SCE_P_OPERATOR 10        /* Python lexer operator style */
+#endif
+
+/* Languages that get brace/condition-aware advanced indent — macOS
+ * _cLikeLanguages() verbatim; the keys are the GAP-112 canonical
+ * language names carried in "npp-lang" (incl. the "javascript" session
+ * alias next to "javascript.js"). UDL and unlisted languages fall
+ * through to the basic copy-previous-indent path. */
+static gboolean indent_lang_is_clike(const char *lang)
+{
+    static const char *const k[] = {
+        "c", "cpp", "objc", "cs", "java",
+        "javascript", "javascript.js", "typescript", "swift", "go", "rust",
+        "php", "jsp", "css", "perl", "powershell",
+        "json", "json5", "d", "actionscript", "rc", NULL
+    };
+    if (!lang || !*lang) return FALSE;
+    for (int i = 0; k[i]; i++)
+        if (g_ascii_strcasecmp(lang, k[i]) == 0) return TRUE;
+    return FALSE;
+}
+
+/* Deliberate divergence from macOS: both line probes below run GRegex
+ * on the raw line bytes instead of SCI_SEARCHINTARGET. That keeps the
+ * result independent of the session's regex backend (SCFIND_POSIX vs
+ * CXX11 vs Boost — GAP-140) AND avoids clobbering the user's
+ * SETTARGETRANGE/SETSEARCHFLAGS state mid-keystroke, which the macOS
+ * implementation silently does. Patterns and accept rules are copied
+ * exactly; PCRE and std::regex agree on leftmost-first alternation for
+ * these expressions. */
+
+/* macOS _isConditionExprLine: the FIRST match of the alternation must
+ * end exactly at the line end (their `end == endPos` check). */
+static gboolean indent_line_is_condition(GtkWidget *sci, Sci_Position line)
+{
+    if (line < 0 || line >= (Sci_Position)sci_msg(sci, SCI_GETLINECOUNT, 0, 0))
+        return FALSE;
+    Sci_Position s = (Sci_Position)sci_msg(sci, SCI_POSITIONFROMLINE,   (uptr_t)line, 0);
+    Sci_Position e = (Sci_Position)sci_msg(sci, SCI_GETLINEENDPOSITION, (uptr_t)line, 0);
+    if (s >= e) return FALSE;
+
+    static GRegex *rx;
+    if (!rx)
+        rx = g_regex_new(
+            "((else[ \\t]+)?if|for|while)[ \\t]*\\(.*\\)[ \\t]*|else[ \\t]*",
+            G_REGEX_RAW, 0, NULL);
+
+    const char *doc = (const char *)sci_msg(sci, SCI_GETCHARACTERPOINTER, 0, 0);
+    if (!doc || !rx) return FALSE;
+
+    GMatchInfo *mi = NULL;
+    gboolean hit = FALSE;
+    if (g_regex_match_full(rx, doc + s, (gssize)(e - s), 0, 0, &mi, NULL)) {
+        gint mstart = 0, mend = 0;
+        if (g_match_info_fetch_pos(mi, 0, &mstart, &mend))
+            hit = (mend == (gint)(e - s));
+    }
+    if (mi) g_match_info_free(mi);
+    return hit;
+}
+
+/* macOS _findMatchedBraceFrom: style-blind backward balance scan.
+ * Deliberately NOT SCI_BRACEMATCH — the freshly typed '}' may be
+ * unstyled and BRACEMATCH requires style equality. Zero-copy via the
+ * character pointer so the worst case (no match in a huge file) is one
+ * message + a memory scan, not millions of GETCHARAT round-trips. */
+static Sci_Position indent_find_open_brace(GtkWidget *sci, Sci_Position from)
+{
+    if (from < 0) return -1;
+    const char *doc = (const char *)sci_msg(sci, SCI_GETCHARACTERPOINTER, 0, 0);
+    if (!doc) return -1;
+    int balance = 0;
+    for (Sci_Position i = from; i >= 0; i--) {
+        char c = doc[i];
+        if (c == '{') {
+            if (balance == 0) return i;
+            balance--;
+        } else if (c == '}') {
+            balance++;
+        }
+    }
+    return -1;
+}
+
+/* macOS _maintainIndentCLike. */
+static void maintain_indent_clike(GtkWidget *sci, Sci_Position cur_line,
+                                  Sci_Position prev_line, int indent_prev,
+                                  int tab_w, int eol_mode)
+{
+    Sci_Position cur_pos  = (Sci_Position)sci_msg(sci, SCI_GETCURRENTPOS, 0, 0);
+    Sci_Position prev_pos = cur_pos - (eol_mode == SC_EOL_CRLF ? 3 : 2);
+    char prev_ch = prev_pos >= 0
+        ? (char)sci_msg(sci, SCI_GETCHARAT, (uptr_t)prev_pos, 0) : 0;
+    char next_ch = (char)sci_msg(sci, SCI_GETCHARAT, (uptr_t)cur_pos, 0);
+
+    if (prev_ch == '{') {
+        if (next_ch == '}') {
+            /* Enter between { and } — insert a third line so the closer
+             * gets its own row at the parent's indent, then indent the
+             * middle line one level deeper (caret ends up there). */
+            const char *eol = (eol_mode == SC_EOL_CRLF) ? "\r\n"
+                            : (eol_mode == SC_EOL_LF)   ? "\n" : "\r";
+            sci_msg(sci, SCI_INSERTTEXT, (uptr_t)cur_pos, (sptr_t)eol);
+            sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)(cur_line + 1),
+                    (sptr_t)indent_prev);
+        }
+        sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line,
+                (sptr_t)(indent_prev + tab_w));
+    } else if (next_ch == '{') {
+        /* Caret sits before an opening brace — keep the parent indent. */
+        sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line,
+                (sptr_t)indent_prev);
+    } else if (indent_line_is_condition(sci, prev_line)) {
+        /* Braceless if/for/while/else — one extra level. */
+        sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line,
+                (sptr_t)(indent_prev + tab_w));
+    } else {
+        if (indent_prev > 0) {
+            /* Two lines up was a braceless condition → its single
+             * statement just ended; de-indent back out. */
+            if (prev_line > 0 && indent_line_is_condition(sci, prev_line - 1))
+                sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line,
+                        (sptr_t)MAX(0, indent_prev - tab_w));
+            else
+                sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line,
+                        (sptr_t)indent_prev);
+        }
+    }
+
+    Sci_Position np = (Sci_Position)sci_msg(sci, SCI_GETLINEINDENTPOSITION,
+                                            (uptr_t)cur_line, 0);
+    sci_msg(sci, SCI_GOTOPOS, (uptr_t)np, 0);
+}
+
+/* macOS _maintainIndentPython: previous line ends in `:` (optionally
+ * followed by whitespace/comment) AND that colon carries the OPERATOR
+ * style — a colon inside a string or comment must not indent. */
+static void maintain_indent_python(GtkWidget *sci, Sci_Position cur_line,
+                                   Sci_Position prev_line, int indent_prev,
+                                   int tab_w)
+{
+    if (prev_line >= 0) {
+        Sci_Position s = (Sci_Position)sci_msg(sci, SCI_POSITIONFROMLINE,   (uptr_t)prev_line, 0);
+        Sci_Position e = (Sci_Position)sci_msg(sci, SCI_GETLINEENDPOSITION, (uptr_t)prev_line, 0);
+        if (s < e) {
+            static GRegex *rx;
+            if (!rx) rx = g_regex_new(":[ \\t]*(#|$)", G_REGEX_RAW, 0, NULL);
+            const char *doc = (const char *)sci_msg(sci, SCI_GETCHARACTERPOINTER, 0, 0);
+            GMatchInfo *mi = NULL;
+            if (doc && rx &&
+                g_regex_match_full(rx, doc + s, (gssize)(e - s), 0, 0, &mi, NULL)) {
+                gint mstart = 0, mend = 0;
+                if (g_match_info_fetch_pos(mi, 0, &mstart, &mend)) {
+                    sptr_t style = sci_msg(sci, SCI_GETSTYLEAT,
+                                           (uptr_t)(s + mstart), 0);
+                    if (style == SCE_P_OPERATOR) {
+                        g_match_info_free(mi);
+                        sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line,
+                                (sptr_t)(indent_prev + tab_w));
+                        Sci_Position np = (Sci_Position)sci_msg(sci,
+                            SCI_GETLINEINDENTPOSITION, (uptr_t)cur_line, 0);
+                        sci_msg(sci, SCI_GOTOPOS, (uptr_t)np, 0);
+                        return;
+                    }
+                }
+            }
+            if (mi) g_match_info_free(mi);
+        }
+    }
+
+    if (indent_prev > 0) {
+        sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line, (sptr_t)indent_prev);
+        Sci_Position np = (Sci_Position)sci_msg(sci, SCI_GETLINEINDENTPOSITION,
+                                                (uptr_t)cur_line, 0);
+        sci_msg(sci, SCI_GOTOPOS, (uptr_t)np, 0);
+    }
+}
+
+/* macOS _maintainIndentation — the SCN_CHARADDED entry point. */
+static void maintain_indentation(GtkWidget *sci, int ch)
+{
+    /* Skip during macro recording/playback (Windows rule): the recorded
+     * macro replays the indentation edits itself; re-applying them here
+     * would double-indent. */
+    if (macro_is_recording() || macro_is_playing()) return;
+    if (g_prefs.auto_indent == AUTO_INDENT_NONE) return;
+
+    int eol_mode = (int)sci_msg(sci, SCI_GETEOLMODE, 0, 0);
+    Sci_Position cur_pos  = (Sci_Position)sci_msg(sci, SCI_GETCURRENTPOS, 0, 0);
+    Sci_Position cur_line = (Sci_Position)sci_msg(sci, SCI_LINEFROMPOSITION,
+                                                  (uptr_t)cur_pos, 0);
+    int tab_w = (int)sci_msg(sci, SCI_GETTABWIDTH, 0, 0);
+    if (tab_w < 1) tab_w = 4;
+
+    const char *lang = (const char *)g_object_get_data(G_OBJECT(sci), "npp-lang");
+    if (!lang) lang = "";
+    gboolean advanced = (g_prefs.auto_indent == AUTO_INDENT_ADVANCED);
+    gboolean clike    = indent_lang_is_clike(lang);
+
+    /* EOL-mode-aware newline detection (macOS 4767): under CRLF the
+     * handler sees BOTH '\r' and '\n' — act on '\n' only, or every
+     * Enter would double-process. */
+    gboolean is_newline =
+        ((eol_mode == SC_EOL_CRLF || eol_mode == SC_EOL_LF) && ch == '\n') ||
+        (eol_mode == SC_EOL_CR && ch == '\r');
+
+    if (!is_newline) {
+        /* '}' typed as the first non-whitespace of its line (advanced,
+         * C-like): re-align the line to the matching '{' line's indent
+         * and park the caret after the brace. */
+        if (advanced && clike && ch == '}') {
+            Sci_Position line_start = (Sci_Position)sci_msg(sci,
+                SCI_POSITIONFROMLINE, (uptr_t)cur_line, 0);
+            const char *doc = (const char *)sci_msg(sci,
+                SCI_GETCHARACTERPOINTER, 0, 0);
+            if (!doc) return;
+            for (Sci_Position i = cur_pos - 2; i >= line_start; i--)
+                if (doc[i] != ' ' && doc[i] != '\t') return;
+
+            Sci_Position match = indent_find_open_brace(
+                sci, cur_pos >= 2 ? cur_pos - 2 : 0);
+            if (match < 0) return;
+            Sci_Position mline = (Sci_Position)sci_msg(sci,
+                SCI_LINEFROMPOSITION, (uptr_t)match, 0);
+            if (mline == cur_line) return;
+            sptr_t mindent = sci_msg(sci, SCI_GETLINEINDENTATION,
+                                     (uptr_t)mline, 0);
+            sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line, mindent);
+            Sci_Position np = (Sci_Position)sci_msg(sci,
+                SCI_GETLINEINDENTPOSITION, (uptr_t)cur_line, 0);
+            sci_msg(sci, SCI_GOTOPOS, (uptr_t)(np + 1), 0);
+        }
+        return;
+    }
+
+    Sci_Position prev_line = cur_line - 1;
+    if (prev_line < 0) return;
+
+    /* Enter pressed on an empty line — don't indent the new one
+     * (macOS 4805; their subsequent scan-back-for-non-empty loop is
+     * unreachable behind this return and is omitted). */
+    Sci_Position ps = (Sci_Position)sci_msg(sci, SCI_POSITIONFROMLINE,   (uptr_t)prev_line, 0);
+    Sci_Position pe = (Sci_Position)sci_msg(sci, SCI_GETLINEENDPOSITION, (uptr_t)prev_line, 0);
+    if (pe - ps == 0) return;
+
+    int indent_prev = (int)sci_msg(sci, SCI_GETLINEINDENTATION,
+                                   (uptr_t)prev_line, 0);
+
+    if (advanced && clike) {
+        maintain_indent_clike(sci, cur_line, prev_line, indent_prev,
+                              tab_w, eol_mode);
+        return;
+    }
+    if (advanced && g_ascii_strcasecmp(lang, "python") == 0) {
+        maintain_indent_python(sci, cur_line, prev_line, indent_prev, tab_w);
+        return;
+    }
+
+    /* Basic mode — and the advanced fallback for every other language:
+     * copy the previous line's indentation. */
+    if (indent_prev > 0) {
+        sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line, (sptr_t)indent_prev);
+        Sci_Position np = (Sci_Position)sci_msg(sci, SCI_GETLINEINDENTPOSITION,
+                                                (uptr_t)cur_line, 0);
+        sci_msg(sci, SCI_GOTOPOS, (uptr_t)np, 0);
+    }
+}
+
 static void on_sci_notify(GtkWidget *sci, SCNotification *n, gpointer data)
 {
     (void)data;
@@ -1799,16 +2849,14 @@ static void on_sci_notify(GtkWidget *sci, SCNotification *n, gpointer data)
         backup_clean(doc);
         /* GAP-42: native change history converts modified→saved on the
          * savepoint itself — no manual marker conversion needed. */
-        int page = sci_page_num(sci);
-        refresh_tab_label(page);
+        refresh_tab_label_for(sci);
         update_window_title();
         /* The Document List panel mirrors the tab's saved/modified
          * floppy — refresh it from the same trigger. */
         main_doclist_refresh();
     } else if (code == SCN_SAVEPOINTLEFT) {
         doc->modified = TRUE;
-        int page = sci_page_num(sci);
-        refresh_tab_label(page);
+        refresh_tab_label_for(sci);
         update_window_title();
         main_doclist_refresh();
     } else if (code == SCN_UPDATEUI) {
@@ -1819,7 +2867,13 @@ static void on_sci_notify(GtkWidget *sci, SCNotification *n, gpointer data)
             docmap_sync_scroll(sci);
         }
 
-        /* Brace highlighting */
+        /* Brace highlighting. GAP-148 — skipped on large files unless
+         * the pref allows (macOS updateBraceHighlight gate). */
+        if (!main_large_file_allows(sci, "bracematch")) {
+            sci_msg(sci, SCI_BRACEHIGHLIGHT, (uptr_t)-1, (sptr_t)-1);
+            goto brace_done;
+        }
+        {
         Sci_Position pos = (Sci_Position)sci_msg(sci, SCI_GETCURRENTPOS, 0, 0);
         static const char braces[] = "()[]{}<>";
         Sci_Position brace_pos = -1;
@@ -1840,11 +2894,22 @@ static void on_sci_notify(GtkWidget *sci, SCNotification *n, gpointer data)
         } else {
             sci_msg(sci, SCI_BRACEHIGHLIGHT, (uptr_t)-1, (sptr_t)-1);
         }
+        }
+brace_done:;
 
         /* API calltip: retarget the highlighted parameter as the caret
          * moves (macOS _refreshActiveCalltipOnCaretMove). */
         if (n->updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION))
             autocomplete_on_update_ui(sci);
+
+        /* GAP-134 — smart highlight follows the selection. macOS calls
+         * updateSmartHighlight on every SCN_UPDATEUI (EditorView.mm:5510);
+         * here it defers to idle (see smarthl_update_schedule) and skips
+         * pure scrolls — a scroll can change neither selection nor
+         * content, so the marks are already right and a whole-document
+         * clear+resweep per wheel notch would be pure waste. */
+        if (n->updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION))
+            smarthl_update_schedule(sci);
 
         /* GAP-37 — re-mark clickable links only when content or the
          * viewport changed (a bare caret move can't shift link spans).
@@ -1882,12 +2947,29 @@ static void on_sci_notify(GtkWidget *sci, SCNotification *n, gpointer data)
             zoom_save_schedule();
             zoom_propagating = FALSE;
         }
+        /* GAP-149 — refit the line-number margin at the new zoom so
+         * digits don't clip (SCN_ZOOM fires after the zoom lands, so
+         * SCI_TEXTWIDTH returns post-zoom pixels — macOS hook). */
+        recompute_line_margin(sci);
         /* GAP-31 — tabs follow the editor zoom when the pref is on. */
         if (g_prefs.tab_follow_zoom)
             editor_refresh_all_tab_labels();
+        /* GAP-173 — the status bar's Zoom token tracks every zoom path
+         * immediately (a Ctrl+wheel zoom raises no SCN_UPDATEUI, so the
+         * bar would otherwise show stale until the next caret move).
+         * Same visible-tab gate as SCN_UPDATEUI; the propagation above
+         * re-raises SCN_ZOOM on the visible view when another one
+         * notified first, so that view lands here too. */
+        if (sci_of_page(gtk_notebook_get_current_page(
+                            GTK_NOTEBOOK(s_notebook))) == sci)
+            statusbar_update_from_sci(sci);
     } else if (code == SCN_DOUBLECLICK) {
-        /* GAP-37 — plain double-click on a marked link opens it. */
-        link_double_click(sci, (sptr_t)n->position, (int)n->modifiers);
+        /* GAP-37 — plain double-click on a marked link opens it;
+         * otherwise the Ctrl+double-click delimiter handler gets a look
+         * (GAP-147, macOS SCN_DOUBLECLICK dispatch). */
+        if (!link_double_click(sci, (sptr_t)n->position, (int)n->modifiers))
+            delimiter_double_click(sci, (sptr_t)n->position,
+                                   (int)n->modifiers);
     } else if (code == SCN_CALLTIPCLICK) {
         /* Up/down arrows in an API calltip cycle through overloads. */
         autocomplete_on_calltip_click(sci, (int)n->position);
@@ -1895,7 +2977,9 @@ static void on_sci_notify(GtkWidget *sci, SCNotification *n, gpointer data)
         /* SCN_MARGINCLICK sets position (line start), not line — derive it */
         int line = (int)sci_msg(sci, SCI_LINEFROMPOSITION, (uptr_t)n->position, 0);
         if (n->margin == 1) {
-            main_toggle_bookmark_at_line(sci, line);
+            /* GAP-155 — a hide-lines boundary marker eats the click. */
+            if (!editor_unhide_at_line(sci, line))
+                main_toggle_bookmark_at_line(sci, line);
         } else if (n->margin == 2) {
             int lvl = (int)sci_msg(sci, SCI_GETFOLDLEVEL, (uptr_t)line, 0);
             if (lvl & SC_FOLDLEVELHEADERFLAG)
@@ -1906,53 +2990,27 @@ static void on_sci_notify(GtkWidget *sci, SCNotification *n, gpointer data)
         /* Auto-Insert matched pairs + html/xml close tag (GAP-12,
          * macOS efbb0a7 / Windows AutoCompletion::insertMatchedChars). */
         editor_auto_insert_on_char(sci, n->ch);
-        if (g_prefs.auto_indent != AUTO_INDENT_NONE && (n->ch == '\n' || n->ch == '\r')) {
-            Sci_Position cur_line = (Sci_Position)sci_msg(sci, SCI_LINEFROMPOSITION,
-                (uptr_t)sci_msg(sci, SCI_GETCURRENTPOS, 0, 0), 0);
-            Sci_Position prev_line = cur_line - 1;
-            if (prev_line < 0) return;
-
-            int indent = (int)sci_msg(sci, SCI_GETLINEINDENTATION, (uptr_t)prev_line, 0);
-            int tab_w  = (int)sci_msg(sci, SCI_GETTABWIDTH, 0, 0);
-            if (tab_w < 1) tab_w = 4;
-
-            if (g_prefs.auto_indent >= AUTO_INDENT_BASIC + 1) {
-                /* Advanced: look at the last non-whitespace char of prev line */
-                Sci_Position line_start = (Sci_Position)sci_msg(sci,
-                    SCI_POSITIONFROMLINE, (uptr_t)prev_line, 0);
-                Sci_Position line_end   = (Sci_Position)sci_msg(sci,
-                    SCI_GETLINEENDPOSITION, (uptr_t)prev_line, 0);
-                char last_ch = 0;
-                for (Sci_Position p = line_end - 1; p >= line_start; p--) {
-                    char c = (char)sci_msg(sci, SCI_GETCHARAT, (uptr_t)p, 0);
-                    if (c != ' ' && c != '\t') { last_ch = c; break; }
-                }
-                if (last_ch == '{' || last_ch == ':')
-                    indent += tab_w;
-
-                /* If the new line (being typed) starts with '}', dedent it */
-                Sci_Position cur_start = (Sci_Position)sci_msg(sci,
-                    SCI_POSITIONFROMLINE, (uptr_t)cur_line, 0);
-                char first_ch = (char)sci_msg(sci, SCI_GETCHARAT, (uptr_t)cur_start, 0);
-                if (first_ch == '}' && indent >= tab_w)
-                    indent -= tab_w;
-            }
-
-            sci_msg(sci, SCI_SETLINEINDENTATION, (uptr_t)cur_line, (sptr_t)indent);
-            /* Move caret to end of new indentation */
-            Sci_Position new_pos = (Sci_Position)sci_msg(sci,
-                SCI_GETLINEINDENTPOSITION, (uptr_t)cur_line, 0);
-            sci_msg(sci, SCI_SETSEL, (uptr_t)new_pos, (sptr_t)new_pos);
-        }
+        /* GAP-133 — full maintainIndentation port (see the block above
+         * on_sci_notify); also handles '}' re-align, so it runs for
+         * every added char, not just newlines. */
+        maintain_indentation(sci, n->ch);
     } else if (code == SCN_MODIFIED &&
                (n->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))) {
         auto_insert_track_modified(sci,
             (Sci_Position)n->position, (Sci_Position)n->length,
             (n->modificationType & SC_MOD_INSERTTEXT) != 0);
+        /* GAP-149 — grow/shrink the line-number margin when an edit
+         * changes the line count; O(1) unless a digit boundary is
+         * crossed (macOS maintainLineNumberWidthOnEdit). */
+        if (n->linesAdded != 0)
+            maintain_line_margin_on_edit(sci);
         link_gen_bump(sci);
         if (doc->filepath)
             gitgutter_update(sci, doc->filepath);
         funclist_schedule_update(sci);
+        /* Document Map re-copy (debounced in docmap.c) — the map holds a
+         * private COPY of the document, so edits must be propagated. */
+        docmap_notify_modified(sci);
         /* GAP-64 — hide the watermark when content appears; re-show if
          * the untitled buffer empties back out. */
         watermark_refresh();
@@ -2007,6 +3065,15 @@ static void on_switch_page(GtkNotebook *nb, GtkWidget *page,
     extern void main_sync_language_menu(const char *key);
     main_sync_language_menu(
         (const char *)g_object_get_data(G_OBJECT(sci), "npp-lang"));
+    /* GAP-150 — per-doc menu checks (read-only, EOL, monitoring, pin,
+     * RTL, …) follow the incoming tab. DEFERRED to idle: during a
+     * switch-page emission the notebook still reports the OLD page
+     * (same trap as the language-menu sync above), so a synchronous
+     * sync would publish the outgoing tab's state. */
+    {
+        extern gboolean main_menu_state_sync_idle(gpointer);
+        g_idle_add(main_menu_state_sync_idle, NULL);
+    }
     update_window_title();
     findreplace_set_sci(sci);
     toolbar_sync_toggles(sci);
@@ -2025,6 +3092,16 @@ static void on_switch_page(GtkNotebook *nb, GtkWidget *page,
      * showed empty until the user typed). */
     if (funclist_is_visible())
         funclist_update(sci);
+    /* Document Map follows the active tab while open — macOS re-targets
+     * with setTrackedEditor: on every editor activation
+     * (MainWindowController.mm didActivateEditor ~9237). Without this
+     * the map kept showing the previously active document. */
+    if (docmap_is_visible())
+        docmap_update(sci);
+    /* GAP-120 — a deferred file-changed prompt may target the tab that
+     * just became visible; the idle steps past this emission (the
+     * notebook still reports the OLD page here). */
+    schedule_pending_recheck();
     extern void main_mdpreview_notify_changed(void);
     main_mdpreview_notify_changed();
     /* Incoming page, not editor_current_doc(): during switch-page the
@@ -2056,6 +3133,30 @@ static gboolean save_doc(NppDoc *doc);
  * the dialog then grows a "Don't Save All" button (macOS 7ddc6be,
  * issue #214) which discards this doc AND suppresses the prompt for
  * every remaining doc in the same batch. */
+
+/* GAP-180 — translated button caption with a GTK mnemonic. The English
+ * fallback carries the mnemonic position ("_Don't Save"); a translated
+ * caption gets one on its first character (GTK needs some mnemonic for
+ * Alt+key; the response id — not the label — is what Return/Escape and
+ * the callers key on, so translation can never detach a shortcut). */
+static void save_btn_label(char *out, size_t cap,
+                           const char *english, const char *fallback)
+{
+    const char *t = i18n_translate(english);
+    if (!t || t == english || strcmp(t, english) == 0) {
+        g_strlcpy(out, fallback, cap);
+        return;
+    }
+    /* Escape a literal underscore in the translation, then prefix one. */
+    GString *s = g_string_new("_");
+    for (const char *p = t; *p; p++) {
+        if (*p == '_') g_string_append(s, "__");
+        else           g_string_append_c(s, *p);
+    }
+    g_strlcpy(out, s->str, cap);
+    g_string_free(s, TRUE);
+}
+
 static gboolean ask_save_full(NppDoc *doc, gboolean *dont_save_all)
 {
     if (!doc->modified) return TRUE;
@@ -2065,19 +3166,39 @@ static gboolean ask_save_full(NppDoc *doc, gboolean *dont_save_all)
         ? g_path_get_basename(doc->filepath)
         : "this document";
 
+    /* GAP-182 (macOS 74d0595) — the message reuses the Windows
+     * DoSaveOrNot translation via the engine's alias table; the old
+     * T("msg.Reload.message") key never resolved, so this line was
+     * English in every locale. The engine validated the %s specifier at
+     * map build, making the non-literal printf safe. */
+    gchar *save_msg = g_strdup_printf(
+        i18n_translate("Save changes to \"%s\"?"), name);
     GtkWidget *dlg = gtk_message_dialog_new(
         GTK_WINDOW(s_window),
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-        GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
-        T("msg.Reload.message", "Save changes to \"%s\"?"), name);
+        GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", save_msg);
+    g_free(save_msg);
 
-    gtk_dialog_add_button(GTK_DIALOG(dlg), TM("msg.DontSave", "_Don't Save"), GTK_RESPONSE_NO);
+    /* GAP-180 — the TM("msg.*") keys never resolved (the catalog only
+     * produces msg.<Elem>.<attr> keys), so these buttons were English in
+     * every locale. Translate the English caption the macOS way
+     * ([loc translate:@"Don't Save"], ec0425c) and keep a mnemonic. */
+    char b_dontsave[128], b_dontsaveall[128], b_cancel[128], b_save[128];
+    save_btn_label(b_dontsave,    sizeof b_dontsave,    "Don't Save",     "_Don't Save");
+    save_btn_label(b_dontsaveall, sizeof b_dontsaveall, "Don't Save All", "D_on't Save All");
+    save_btn_label(b_cancel,      sizeof b_cancel,      "Cancel",         "_Cancel");
+    save_btn_label(b_save,        sizeof b_save,        "Save",           "_Save");
+    if (g_getenv("NPP_I18N_DEBUG"))   /* headless check of the captions */
+        g_message("[i18n] save prompt msg=[%s] buttons: %s | %s | %s | %s",
+                  i18n_translate("Save changes to \"%s\"?"),
+                  b_dontsave, b_dontsaveall, b_cancel, b_save);
+    gtk_dialog_add_button(GTK_DIALOG(dlg), b_dontsave, GTK_RESPONSE_NO);
     if (dont_save_all)
         gtk_dialog_add_button(GTK_DIALOG(dlg),
-                              TM("msg.DontSaveAll", "D_on't Save All"),
+                              b_dontsaveall,
                               GTK_RESPONSE_REJECT);
-    gtk_dialog_add_button(GTK_DIALOG(dlg), TM("msg.Cancel", "_Cancel"), GTK_RESPONSE_CANCEL);
-    gtk_dialog_add_button(GTK_DIALOG(dlg), TM("msg.Save",   "_Save"),   GTK_RESPONSE_YES);
+    gtk_dialog_add_button(GTK_DIALOG(dlg), b_cancel, GTK_RESPONSE_CANCEL);
+    gtk_dialog_add_button(GTK_DIALOG(dlg), b_save,   GTK_RESPONSE_YES);
     gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_YES);
 
     int resp = gtk_dialog_run(GTK_DIALOG(dlg));
@@ -2263,6 +3384,51 @@ static gboolean on_tabscroll(GtkEventControllerScroll *sc,
     return GDK_EVENT_STOP;
 }
 
+/* GAP-159 — mouse-wheel scroll-speed gain (macOS scrollSpeedGain).
+ * The vendored Scintilla scrolls exactly one line per wheel notch
+ * (patch 0004); at gain 1 this controller declines everything and that
+ * path runs untouched. At higher gains a CAPTURE-phase controller on
+ * the wrapper claims the wheel event first and scrolls gain*notches
+ * lines via SCI_LINESCROLL. Fractional (touchpad) deltas accumulate
+ * until they amount to a whole line. */
+static gboolean on_wheel_gain_scroll(GtkEventControllerScroll *c,
+                                     double dx, double dy, gpointer ud)
+{
+    (void)dx;
+    if (g_prefs.scroll_wheel_gain <= 1) return FALSE;
+    if (!isfinite(dy) || dy == 0.0) return FALSE;
+    /* Modified wheel is not a scroll: Ctrl+wheel = zoom (Scintilla),
+     * Shift+wheel = horizontal — let them through untouched. */
+    GdkModifierType st = gtk_event_controller_get_current_event_state(
+        GTK_EVENT_CONTROLLER(c));
+    if (st & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_ALT_MASK))
+        return FALSE;
+    GtkWidget *sci = ud;
+    double *accum = g_object_get_data(G_OBJECT(sci), "npp-wheel-accum");
+    if (!accum) {
+        accum = g_new0(double, 1);
+        g_object_set_data_full(G_OBJECT(sci), "npp-wheel-accum",
+                               accum, g_free);
+    }
+    *accum += dy * g_prefs.scroll_wheel_gain;
+    int lines = (int)*accum;
+    if (lines) {
+        *accum -= lines;
+        sci_msg(sci, SCI_LINESCROLL, 0, lines);
+    }
+    return TRUE;
+    (void)c;
+}
+
+static void attach_wheel_gain(GtkWidget *sw, GtkWidget *sci)
+{
+    GtkEventController *c = gtk_event_controller_scroll_new(
+        GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+    gtk_event_controller_set_propagation_phase(c, GTK_PHASE_CAPTURE);
+    g_signal_connect(c, "scroll", G_CALLBACK(on_wheel_gain_scroll), sci);
+    gtk_widget_add_controller(sw, c);
+}
+
 static void tabscroll_attach(GtkWidget *nb)
 {
     /* The controller goes on the notebook's HEADER, not the notebook:
@@ -2279,10 +3445,47 @@ static void tabscroll_attach(GtkWidget *nb)
     gtk_widget_add_controller(hdr, sc);
 }
 
+/* Doppelklick auf die leere Fläche der Tab-Leiste = neues Dokument
+ * (wie der "New"-Button). Klicks auf Tabs und Scroll-Pfeile ignorieren. */
+static void on_tabbar_pressed(GtkGestureClick *gc, int n_press,
+                              double x, double y, gpointer ud)
+{
+    (void)ud;
+    if (n_press != 2) return;
+    GtkWidget *hdr = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gc));
+    GtkWidget *hit = gtk_widget_pick(hdr, x, y, GTK_PICK_DEFAULT);
+    const char *name = hit ? gtk_widget_get_css_name(hit) : NULL;
+    if (g_strcmp0(name, "header") != 0 && g_strcmp0(name, "tabs") != 0)
+        return;
+    g_action_group_activate_action(
+        G_ACTION_GROUP(g_application_get_default()), "new", NULL);
+}
+
+static void tabbar_dblclick_attach(GtkWidget *nb)
+{
+    GtkWidget *hdr = gtk_widget_get_first_child(nb);
+    if (!hdr) return;
+    GtkGesture *gc = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gc), GDK_BUTTON_PRIMARY);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(gc),
+                                               GTK_PHASE_CAPTURE);
+    g_signal_connect(gc, "pressed", G_CALLBACK(on_tabbar_pressed), NULL);
+    gtk_widget_add_controller(hdr, GTK_EVENT_CONTROLLER(gc));
+}
+
 GtkWidget *editor_init(GtkWidget *window)
 {
     stylestore_init(NULL);
     s_window   = window;
+    /* GAP-119 — seed the vendored-Scintilla CJK-wrap gate from the pref
+     * BEFORE any view lays out (editor_apply_prefs is not called at
+     * startup — the GAP-114 lesson). */
+    NextpadSetCJKFriendlyWrap(g_prefs.cjk_wrap);
+    /* GAP-120 — deferred file-changed prompts fire when the window
+     * becomes active again (the tab-visibility half re-checks on
+     * switch-page). */
+    g_signal_connect(window, "notify::is-active",
+                     G_CALLBACK(on_window_active_changed), NULL);
     s_notebook = gtk_notebook_new();
     /* Marks this as the editor notebook so install_tab_color_css() can
      * scope the macOS tab styling here and not to Preferences / Plugin
@@ -2294,10 +3497,13 @@ GtkWidget *editor_init(GtkWidget *window)
                                !g_prefs.hide_tab_bar);   /* macOS #183 */
     g_signal_connect(s_notebook, "switch-page", G_CALLBACK(on_switch_page), NULL);
     tabscroll_attach(s_notebook);                        /* GAP-106 */
+    tabbar_dblclick_attach(s_notebook);   /* Doppelklick leere Tab-Leiste = New */
     g_signal_connect(s_notebook, "page-removed",
                      G_CALLBACK(on_page_removed), NULL);
     g_signal_connect(s_notebook, "page-reordered",
                      G_CALLBACK(on_page_reordered), NULL);
+    g_signal_connect(s_notebook, "page-reordered",
+                     G_CALLBACK(on_any_page_reordered), NULL);   /* GAP-124 */
     /* GAP-102 — the trailing + ▾ ✕ controls are NOT a notebook action
      * widget any more: they live in the toolbar (both appearance styles),
      * exactly as macOS ships them (kTBTabControls). See
@@ -2474,6 +3680,7 @@ void editor_new_doc(void)
     GtkWidget *label = make_tab_label(doc, sci);
     GtkWidget *sw = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), sci);
+    attach_wheel_gain(sw, sci);
     int page = gtk_notebook_get_n_pages(GTK_NOTEBOOK(s_notebook));
     gtk_notebook_append_page(GTK_NOTEBOOK(s_notebook), sw, label);
     gtk_notebook_set_tab_reorderable(GTK_NOTEBOOK(s_notebook), sw, TRUE);
@@ -2509,6 +3716,50 @@ gboolean editor_open_path(const char *path)
         return FALSE;
     }
 
+    /* GAP-148 — large-file mode at THE choke point, so every open path
+     * (File▸Open, session restore, recent, drag-drop, project/doclist
+     * navigation, plugin NPPM_DOOPEN, search-result jumps, CLI) gets the
+     * guard dialog + restrictions, not just the two CLI paths. */
+#define NPP_LARGE_FILE_HARD_MB 2048   /* 2 GB threshold for hard warning */
+    gboolean large = g_prefs.large_file_enabled &&
+        len >= (gsize)g_prefs.large_file_size_mb * 1024u * 1024u;
+    if (large && !g_prefs.large_file_suppress) {
+        gint64 mb = (gint64)(len / (1024 * 1024));
+        /* GAP-183 (macOS 25ff5dd) — the title reuses the Windows
+         * WantToOpenHugeFile alert (via the "Large File Warning" alias)
+         * and the body is the shared MacStrings 90450 text, so both
+         * translate in 137 languages. Buttons Open Anyway / Cancel
+         * replace the old YES_NO-vs-OK_CANCEL split (macOS shape). */
+        gchar *lf_size = g_strdup_printf("%lld MB", (long long)mb);
+        gchar *lf_body = g_strdup_printf(
+            i18n_translate("This file is %s. Opening it will disable "
+                           "syntax highlighting and undo history to keep "
+                           "the app responsive.\n\nDo you want to continue?"),
+            lf_size);
+        GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(s_window),
+            GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
+            "%s", i18n_translate("Large File Warning"));
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg),
+                                                 "%s", lf_body);
+        char b_open[128], b_cancel2[128];
+        save_btn_label(b_open, sizeof b_open, "Open Anyway", "_Open Anyway");
+        save_btn_label(b_cancel2, sizeof b_cancel2, "Cancel", "_Cancel");
+        gtk_dialog_add_button(GTK_DIALOG(dlg), b_cancel2, GTK_RESPONSE_CANCEL);
+        gtk_dialog_add_button(GTK_DIALOG(dlg), b_open, GTK_RESPONSE_OK);
+        gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
+        if (g_getenv("NPP_I18N_DEBUG"))
+            g_message("[i18n] large-file title=[%s] body=[%.60s] open=[%s]",
+                      i18n_translate("Large File Warning"), lf_body, b_open);
+        g_free(lf_size);
+        g_free(lf_body);
+        int resp = gtk_dialog_run(GTK_DIALOG(dlg));
+        gtk_widget_destroy(dlg);
+        if (resp != GTK_RESPONSE_YES && resp != GTK_RESPONSE_OK) {
+            g_free(contents);
+            return FALSE;
+        }
+    }
+
     /* reuse current tab if it's an untouched "new N" */
     NppDoc *cur = editor_current_doc();
     int page;
@@ -2531,6 +3782,7 @@ gboolean editor_open_path(const char *path)
         GtkWidget *label = make_tab_label(doc, sci);
         GtkWidget *sw = gtk_scrolled_window_new();
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), sci);
+    attach_wheel_gain(sw, sci);
         page = gtk_notebook_get_n_pages(GTK_NOTEBOOK(s_notebook));
         gtk_notebook_append_page(GTK_NOTEBOOK(s_notebook), sw, label);
         gtk_notebook_set_tab_reorderable(GTK_NOTEBOOK(s_notebook), sw, TRUE);
@@ -2551,34 +3803,40 @@ gboolean editor_open_path(const char *path)
     cur->encoding = g_strdup(enc_name);
     cur->has_bom  = encoding_has_bom(enc_name);
 
-    sci_msg(sci, SCI_SETTEXT, 0, (sptr_t)utf8);
+    /* GAP-148 — pre-insert undo gate (macOS: undo collection disabled
+     * BEFORE the text lands and stays off for large tabs; the undo
+     * buffer would otherwise shadow the whole multi-GB insert). */
+    sci_msg(sci, SCI_SETUNDOCOLLECTION, large ? 0 : 1, 0);
+    /* Length-aware insert (macOS EditorView.mm ~791: "SCI_ADDTEXT with
+     * explicit length — binary safe"): SETTEXT strlen()s its payload and
+     * truncates at the first NUL, so binary / NUL-embedded files loaded
+     * empty or clipped. Caret lands at the end; GOTOPOS 0 below resets. */
+    sci_msg(sci, SCI_CLEARALL, 0, 0);
+    sci_msg(sci, SCI_ADDTEXT, (uptr_t)utf8_len, (sptr_t)utf8);
     sci_msg(sci, SCI_SETSAVEPOINT, 0, 0);
     sci_msg(sci, SCI_EMPTYUNDOBUFFER, 0, 0);
+    /* Per-widget marking + feature-allow flags (read by
+     * main_large_file_allows at the gated feature sites). */
+    g_object_set_data(G_OBJECT(sci), "npp-is-large",
+                      GINT_TO_POINTER(large ? 1 : 0));
+    if (large) {
+        g_object_set_data(G_OBJECT(sci), "npp-lf-allow-ac",
+            GINT_TO_POINTER(g_prefs.large_file_allow_autocomplete));
+        g_object_set_data(G_OBJECT(sci), "npp-lf-allow-sh",
+            GINT_TO_POINTER(g_prefs.large_file_allow_smart_hilite));
+        g_object_set_data(G_OBJECT(sci), "npp-lf-allow-bm",
+            GINT_TO_POINTER(g_prefs.large_file_allow_brace_match));
+        g_object_set_data(G_OBJECT(sci), "npp-lf-allow-url",
+            GINT_TO_POINTER(g_prefs.large_file_allow_url_click));
+        if (g_prefs.large_file_no_wrap)
+            sci_msg(sci, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
+    }
     /* Loading is not editing — start with a clean change-history
      * margin (macOS parity: ChangeHistorySet runs post-load there). */
     changehistory_clear(sci);
 
-    /* G3.9a: EOL auto-detection. Sample the first 4 KB of the decoded UTF-8
-     * (LF/CR are single-byte ASCII so encoding doesn't matter) and count
-     * occurrences. The dominant line ending wins. Empty / single-line files
-     * fall back to g_prefs.default_eol. */
-    {
-        gsize sample = utf8_len < 4096 ? utf8_len : 4096;
-        int crlf = 0, cr = 0, lf = 0;
-        for (gsize i = 0; i < sample; i++) {
-            if (utf8[i] == '\r') {
-                if (i + 1 < sample && utf8[i + 1] == '\n') { crlf++; i++; }
-                else                                       { cr++; }
-            } else if (utf8[i] == '\n') {
-                lf++;
-            }
-        }
-        int eol_mode = g_prefs.default_eol;
-        if (crlf > cr && crlf > lf)      eol_mode = SC_EOL_CRLF;
-        else if (cr > lf && cr > crlf)   eol_mode = SC_EOL_CR;
-        else if (lf > 0)                 eol_mode = SC_EOL_LF;
-        sci_msg(sci, SCI_SETEOLMODE, (uptr_t)eol_mode, 0);
-    }
+    /* G3.9a / GAP-175: EOL auto-detection on every load. */
+    sci_msg(sci, SCI_SETEOLMODE, (uptr_t)editor_detect_eol(utf8, utf8_len), 0);
     sci_msg(sci, SCI_GOTOPOS, 0, 0);
     g_free(utf8);
 
@@ -2587,7 +3845,13 @@ gboolean editor_open_path(const char *path)
      * (handled by Scintilla's own commands; the bit only blocks edits). */
     sci_msg(sci, SCI_SETREADONLY, access(path, W_OK) == 0 ? 0 : 1, 0);
 
-    lexer_apply_from_path(sci, path);
+    recompute_line_margin(sci);   /* GAP-149 — fit the loaded line count */
+
+    /* GAP-148 — no lexer on large files (macOS setLanguage:@""): a full
+     * lex of a multi-GB buffer dominates open time. Plain text keeps the
+     * theme's default colours. */
+    if (large) lexer_apply(sci, "");
+    else       lexer_apply_from_path(sci, path);
     {
         const char *nl = (const char *)g_object_get_data(G_OBJECT(sci),
                                                          "npp-lang");
@@ -2603,7 +3867,7 @@ gboolean editor_open_path(const char *path)
         main_sync_language_menu(nl ? nl : "");
     }
 
-    refresh_tab_label(page);
+    refresh_tab_label_for(sci);
     gtk_notebook_set_current_page(GTK_NOTEBOOK(s_notebook), page);
     update_window_title();
     statusbar_update_from_sci(sci);
@@ -2616,6 +3880,11 @@ gboolean editor_open_path(const char *path)
      * isn't empty until the user makes the first edit. */
     if (funclist_is_visible())
         funclist_update(sci);
+    /* Document Map: same trap as the funclist/GAP-112 notes above — a
+     * file opening INTO the current untitled tab fires no switch-page,
+     * so the map must be re-fed (new content and lexer) here. */
+    if (docmap_is_visible())
+        docmap_update(sci);
     /* GAP-80 (macOS 09ce824 / Windows parity) — a new FILE-BACKED buffer
      * exists. Deliberately NOT fired for: focusing an already-open file
      * (early return at the top — only BUFFERACTIVATED re-fires), untitled
@@ -2693,6 +3962,22 @@ static gboolean save_doc_to_path(NppDoc *doc, const char *path)
         gchar *adopted = g_strdup(path);
         g_free(doc->filepath);
         doc->filepath = adopted;
+        /* GAP-168 — clone siblings (views sharing this Scintilla document,
+         * editor_clone_to_view) copied the path at clone time; macOS
+         * saveToPath: pushes the new path to cloneSibling, so its tab and
+         * title follow the Save-As instead of keeping the old name. */
+        sptr_t mine = sci_msg(doc->sci, SCI_GETDOCPOINTER, 0, 0);
+        GPtrArray *all = editor_all_docs();
+        for (guint i = 0; i < all->len; i++) {
+            NppDoc *o = g_ptr_array_index(all, i);
+            if (!o || o == doc || !o->sci) continue;
+            if (sci_msg(o->sci, SCI_GETDOCPOINTER, 0, 0) != mine) continue;
+            g_free(o->filepath);
+            o->filepath  = g_strdup(path);
+            o->new_index = 0;
+            refresh_tab_label_for(o->sci);
+        }
+        g_ptr_array_free(all, TRUE);
     }
     sci_msg(doc->sci, SCI_SETSAVEPOINT, 0, 0);
     /* GAP-93 — re-detect the language when the extension changed (Save
@@ -2780,7 +4065,7 @@ static gboolean save_as_dialog_for(NppDoc *doc)
              * NPPN_FILESAVED fires — macOS ordering). */
             doc->new_index = 0;
             filewatch_start(doc);
-            refresh_tab_label(sci_page_num(doc->sci));
+            refresh_tab_label_for(doc->sci);
             update_window_title();
             main_recent_file_add(path);
             main_doclist_refresh();
@@ -2809,7 +4094,7 @@ void editor_mark_dirty(NppDoc *doc)
 {
     if (!doc) return;
     doc->modified = TRUE;
-    if (doc->sci) refresh_tab_label(sci_page_num(doc->sci));
+    if (doc->sci) refresh_tab_label_for(doc->sci);
     update_window_title();
     main_doclist_refresh();
 }
@@ -2859,6 +4144,8 @@ static GtkWidget *secondary_notebook_new(gboolean vertical)
     gtk_notebook_set_show_tabs(GTK_NOTEBOOK(nb),
                                !g_prefs.hide_tab_bar);   /* macOS #183 */
     g_signal_connect(nb, "switch-page", G_CALLBACK(on_switch_page), NULL);
+    g_signal_connect(nb, "page-reordered",
+                     G_CALLBACK(on_any_page_reordered), NULL);   /* GAP-124 */
     tabscroll_attach(nb);                                /* GAP-106 */
     *(vertical ? &s_notebook_v : &s_notebook_h) = nb;
     return nb;
@@ -3022,6 +4309,35 @@ void editor_set_show_eol(gboolean on)
     editor_apply_prefs();
 }
 
+/* GAP-165 — Word Wrap / Indent Guide / Line Numbers were LIVE per-view
+ * toggles that never touched the pref; now session-wide + persisted +
+ * propagated to every view, like the Show-* family above (macOS
+ * toggleWordWrap: / toggleIndentGuides: / toggleLineNumbers:). */
+void editor_set_word_wrap(gboolean on)
+{
+    g_prefs.word_wrap = on;
+    prefs_save();
+    editor_apply_prefs();
+    NppDoc *doc = editor_current_doc();
+    if (doc) toolbar_sync_toggles(doc->sci);
+}
+
+void editor_set_show_indent_guides(gboolean on)
+{
+    g_prefs.show_indent_guides = on;
+    prefs_save();
+    editor_apply_prefs();
+    NppDoc *doc = editor_current_doc();
+    if (doc) toolbar_sync_toggles(doc->sci);
+}
+
+void editor_set_show_line_numbers(gboolean on)
+{
+    g_prefs.show_line_numbers = on;
+    prefs_save();
+    editor_apply_prefs();
+}
+
 /* GAP-34 — move the current tab within its own notebook (split-aware).
  * dir: -2 = to start, -1 = backward, +1 = forward, +2 = to end. */
 void editor_move_current_tab(int dir)
@@ -3141,6 +4457,7 @@ void editor_clone_to_view(gboolean vertical)
     GtkWidget *label = make_tab_label(doc, sci);
     GtkWidget *sw = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), sci);
+    attach_wheel_gain(sw, sci);
     int page = gtk_notebook_append_page(GTK_NOTEBOOK(dst), sw, label);
     gtk_notebook_set_tab_reorderable(GTK_NOTEBOOK(dst), sw, TRUE);
     editor_apply_tab_color(sci);
@@ -3392,11 +4709,59 @@ gboolean editor_save_all(void)
     return ok;
 }
 
+/* GAP-190 (macOS NPPM_RELOADFILE handler) — reload the open doc holding
+ * `path` on behalf of a plugin. with_alert shows the host's reload
+ * confirmation only when the doc has unsaved changes (mirrors macOS
+ * reloadFromDisk:); without it the reload is silent and unconditional.
+ * Synchronous — the plugin message needs the result. Any open doc
+ * matches, not just the current one (macOS searches all editors). */
+gboolean editor_plugin_reload_file(const char *path, gboolean with_alert)
+{
+    if (!path || !*path) return FALSE;
+    NppDoc *doc = NULL;
+    GPtrArray *docs = editor_all_docs();
+    for (guint i = 0; i < docs->len && !doc; i++) {
+        NppDoc *d = g_ptr_array_index(docs, i);
+        if (d->filepath && strcmp(d->filepath, path) == 0) doc = d;
+    }
+    g_ptr_array_free(docs, TRUE);
+    if (!doc) return FALSE;              /* not open in any view */
+
+    if (with_alert && doc->modified) {
+        char *base  = g_path_get_basename(path);
+        gchar *body = g_strdup_printf(
+            i18n_translate("'%s' has unsaved changes.\n"
+                           "Reload and discard changes?"), base);
+        GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(s_window),
+            GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+            "%s", i18n_translate("Reload from Disk"));
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg),
+                                                 "%s", body);
+        char b_reload[128];
+        save_btn_label(b_reload, sizeof b_reload, "Reload", "_Reload");
+        gtk_dialog_add_button(GTK_DIALOG(dlg), b_reload, GTK_RESPONSE_YES);
+        gtk_dialog_add_button(GTK_DIALOG(dlg),
+                              i18n_misc("common-cancel", "_Cancel"),
+                              GTK_RESPONSE_CANCEL);
+        gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_YES);
+        int resp = gtk_dialog_run(GTK_DIALOG(dlg));
+        gtk_widget_destroy(dlg);
+        g_free(body);
+        g_free(base);
+        if (resp != GTK_RESPONSE_YES) return FALSE;
+    }
+    return reload_doc_from_disk(doc, NULL);
+}
+
 void editor_reload_current(void)
 {
     NppDoc *doc = editor_current_doc();
     if (!doc || !doc->filepath) return;
-    reload_doc_from_disk(doc);
+    /* GAP-129 — explicit user request: report a failure once. */
+    char *why = NULL;
+    if (!reload_doc_from_disk(doc, &why))
+        reload_failed_alert(doc, why);
+    g_free(why);
 }
 
 gboolean editor_close_all_but_current(void)
@@ -3445,7 +4810,14 @@ void editor_close_all_quit(GApplication *app)
 {
     GPtrArray *docs = editor_all_docs();
 
-    if (g_prefs.remember_session) {
+    /* GAP-132 — decide via the shared sessionPersistenceEnabled seam, not
+     * the raw pref: under -nosession the session is never written, so the
+     * old `remember_session`-only check took the snapshot-silently branch
+     * and quit — the snapshots were orphaned and the user's edits silently
+     * lost. -nosession now prompts, exactly like pref-OFF (and macOS,
+     * whose sessionPersistenceEnabled includes cliParams.noSession). */
+    extern gboolean session_persistence_enabled(void);
+    if (session_persistence_enabled()) {
         /* Session ON — do NOT prompt for unsaved changes on quit.
          * Snapshot every dirty document to the backup dir and record
          * the backupFilePath in session.xml; next launch reloads the
@@ -3547,6 +4919,127 @@ static void apply_line_spacing(GtkWidget *sci)
     sci_msg(sci, SCI_SETEXTRADESCENT, extra / 2, 0);
 }
 
+/* GAP-165 — the per-view half of editor_apply_prefs(): everything a
+ * single ScintillaView needs to reflect g_prefs. Called for every open
+ * view by editor_apply_prefs() and for each NEW view from setup_sci(). */
+static void apply_prefs_to_view(GtkWidget *sci, gboolean cjk_flip)
+{
+    /* NPP_PREFS_DEBUG=1 — trace what each view ends up with (read back
+     * from Scintilla, so it proves the applied state, not the intent). */
+    static int dbg = -1;
+    if (dbg < 0) dbg = g_getenv("NPP_PREFS_DEBUG") != NULL;
+
+    /* Indentation + caret. P14: per-language override takes precedence. */
+    const char *lang = (const char *)g_object_get_data(G_OBJECT(sci), "npp-lang");
+    /* GAP-158 — macOS keys the Normal-text override as ""; docs with
+     * no language set must pick it up too. */
+    const TabOverride *ovr = prefs_tab_override_for(lang ? lang : "");
+    int  tab_w  = ovr ? ovr->tab_size : g_prefs.tab_width;
+    int  use_t  = ovr ? ovr->use_tabs : g_prefs.use_tabs;
+    sci_msg(sci, SCI_SETTABWIDTH,         (uptr_t)tab_w, 0);
+    sci_msg(sci, SCI_SETUSETABS,          (uptr_t)use_t, 0);
+    apply_word_chars(sci);   /* GAP-146 */
+    sci_msg(sci, SCI_SETCARETLINEVISIBLE, (uptr_t)g_prefs.highlight_current_line, 0);
+    sci_msg(sci, SCI_SETCARETWIDTH,       (uptr_t)g_prefs.caret_width, 0);
+    sci_msg(sci, SCI_SETCARETPERIOD,      (uptr_t)g_prefs.caret_blink_rate, 0);
+    sci_msg(sci, SCI_SETENDATLASTLINE,    g_prefs.scroll_beyond_last_line ? 0 : 1, 0);
+    sci_msg(sci, SCI_SETZOOM,             (uptr_t)g_prefs.zoom_level, 0);
+
+    /* Wrap + virtual space + drag/drop */
+    /* GAP-148 — a large-file tab with no-wrap active must not be
+     * re-wrapped by a global pref pass (macOS keeps the per-view
+     * _wordWrapEnabled=NO). */
+    gboolean lf_nowrap =
+        g_object_get_data(G_OBJECT(sci), "npp-is-large") &&
+        g_prefs.large_file_no_wrap;
+    if (cjk_flip && !lf_nowrap)  /* GAP-119 — force re-layout */
+        sci_msg(sci, SCI_SETWRAPMODE, 0, 0);
+    /* GAP-165/153 — an RTL view keeps forced wrap when the pref goes off
+     * (macOS _propagateWordWrap skips RTL editors on the way down). */
+    if (!lf_nowrap && !(!g_prefs.word_wrap && editor_text_direction_rtl(sci)))
+        sci_msg(sci, SCI_SETWRAPMODE,     g_prefs.word_wrap ? 1 : 0, 0);
+    /* GAP-166 — rectangular-selection virtual space always on (macOS). */
+    sci_msg(sci, SCI_SETVIRTUALSPACEOPTIONS,
+            SCVS_RECTANGULARSELECTION |
+            (g_prefs.virtual_space ? SCVS_USERACCESSIBLE : 0), 0);
+    /* GAP-165 — indent guides are a persisted pref now (macOS default ON). */
+    sci_msg(sci, SCI_SETINDENTATIONGUIDES,
+            g_prefs.show_indent_guides ? SC_IV_LOOKBOTH : SC_IV_NONE, 0);
+    /* Drag/drop disable not exposed by Scintilla as a single message;
+     * setting would require GTK widget-level drag-source unset. Skip. */
+    (void)0;
+
+    /* Margins: line-number, bookmark, fold */
+    sci_msg(sci, SCI_SETMARGINWIDTHN, 0,
+            g_prefs.show_line_numbers ? 44 : 0);
+    sci_msg(sci, SCI_SETMARGINWIDTHN, 1,
+            g_prefs.show_bookmark_margin ? 9 : 0);
+
+    /* Whitespace + EOL display */
+    sci_msg(sci, SCI_SETVIEWWS,    g_prefs.show_whitespace ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE, 0);
+    sci_msg(sci, SCI_SETVIEWEOL,   g_prefs.show_eol ? 1 : 0, 0);
+
+    /* Edge marker */
+    sci_msg(sci, SCI_SETEDGEMODE,   (uptr_t)g_prefs.edge_mode, 0);
+    sci_msg(sci, SCI_SETEDGECOLUMN, (uptr_t)g_prefs.edge_column, 0);
+
+    /* Margin padding (Scintilla calls this "margin left/right" inside the view) */
+    sci_msg(sci, SCI_SETMARGINLEFT,  0, g_prefs.padding_left);
+    sci_msg(sci, SCI_SETMARGINRIGHT, 0, g_prefs.padding_right);
+
+    /* P3 — newly-wired prefs. */
+    sci_msg(sci, SCI_SETBACKSPACEUNINDENTS, g_prefs.backspace_unindent ? 1 : 0, 0);
+    /* GAP-39 — Tab/Shift+Tab indent/outdent line content. Scintilla's
+     * default is already 1; set explicitly so it can't regress (the
+     * macOS port lost Shift+Tab outdent by tying this to the
+     * backspace-unindent pref — af62a97 #201). */
+    sci_msg(sci, SCI_SETTABINDENTS, 1, 0);
+    /* GAP-52 — user Scintilla-command key overrides (shortcuts.xml
+     * ScintillaKeys) land in this editor's live keymap. */
+    {
+        extern void shortcutmap_apply_sci_overrides(GtkWidget *sci);
+        shortcutmap_apply_sci_overrides(sci);
+    }
+    /* GAP-153 — the override pass rebuilds the keymap; re-assert
+     * the RTL arrow mirrors for views currently in RTL mode. */
+    if (editor_text_direction_rtl(sci))
+        apply_rtl_keys(sci, TRUE);
+    sci_msg(sci, SCI_SETFONTQUALITY,        (uptr_t)g_prefs.font_quality, 0);
+    /* Copy/cut whole line when nothing is selected. SCI_COPYALLOWLINE
+     * is a per-call message in Scintilla, not a setter — we rebind the
+     * Cmd+C/Cmd+X behavior in the keypress handler instead. */
+    (void)0;
+
+    /* Fold marker style. SC_MARKNUM_FOLDER/FOLDEROPEN markers
+     * determine the visual style of the fold margin. */
+    int fopen, fclose;
+    switch (g_prefs.fold_style) {
+    case 1:  fopen = SC_MARK_CIRCLEMINUS; fclose = SC_MARK_CIRCLEPLUS;  break;
+    case 2:  fopen = SC_MARK_ARROWDOWN;   fclose = SC_MARK_ARROW;       break;
+    case 3:  fopen = SC_MARK_MINUS;       fclose = SC_MARK_PLUS;        break;
+    case 4:  fopen = SC_MARK_EMPTY;       fclose = SC_MARK_EMPTY;       break;
+    default: fopen = SC_MARK_BOXMINUS;    fclose = SC_MARK_BOXPLUS;     break;
+    }
+    sci_msg(sci, SCI_MARKERDEFINE, SC_MARKNUM_FOLDER,     fclose);
+    sci_msg(sci, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPEN, fopen);
+    /* GAP-149 — measured dynamic width (replaces digits×10
+     * guesswork; no-ops when the dyn pref is off). */
+    recompute_line_margin(sci);
+
+    apply_line_spacing(sci);
+    if (dbg)
+        g_message("[prefs] view %p wrap=%d indent=%d vspace=%d ws=%d eol=%d "
+                  "lnmargin=%d zoom=%d",
+                  (void *)sci,
+                  (int)sci_msg(sci, SCI_GETWRAPMODE, 0, 0),
+                  (int)sci_msg(sci, SCI_GETINDENTATIONGUIDES, 0, 0),
+                  (int)sci_msg(sci, SCI_GETVIRTUALSPACEOPTIONS, 0, 0),
+                  (int)sci_msg(sci, SCI_GETVIEWWS, 0, 0),
+                  (int)sci_msg(sci, SCI_GETVIEWEOL, 0, 0),
+                  (int)sci_msg(sci, SCI_GETMARGINWIDTHN, 0, 0),
+                  (int)sci_msg(sci, SCI_GETZOOM, 0, 0));
+}
+
 void editor_apply_prefs(void)
 {
     /* Hide-tab-bar pref (macOS #183) — all notebooks. */
@@ -3556,96 +5049,25 @@ void editor_apply_prefs(void)
             gtk_notebook_set_show_tabs(GTK_NOTEBOOK(nbs[k]),
                                        !g_prefs.hide_tab_bar);
 
+    /* GAP-119 — flip the global CJK-wrap gate; when the effective value
+     * changed, each wrapped view below is forced through a NONE→WORD
+     * re-layout (SCI_SETWRAPMODE early-outs on an unchanged mode, so a
+     * plain re-set would not re-wrap). */
+    const gboolean cjk_flip =
+        NextpadSetCJKFriendlyWrap(g_prefs.cjk_wrap) != (bool)g_prefs.cjk_wrap;
+
     /* ALL docs — primary + splits (tabs moved to a split view must
      * receive pref changes too). */
     GPtrArray *docs = editor_all_docs();
     for (guint di = 0; di < docs->len; di++) {
         NppDoc *dref = g_ptr_array_index(docs, di);
-        GtkWidget *sci = dref->sci;
-        if (!sci) continue;
-
-        /* Indentation + caret. P14: per-language override takes precedence. */
-        const char *lang = (const char *)g_object_get_data(G_OBJECT(sci), "npp-lang");
-        const TabOverride *ovr = lang ? prefs_tab_override_for(lang) : NULL;
-        int  tab_w  = ovr ? ovr->tab_size : g_prefs.tab_width;
-        int  use_t  = ovr ? ovr->use_tabs : g_prefs.use_tabs;
-        sci_msg(sci, SCI_SETTABWIDTH,         (uptr_t)tab_w, 0);
-        sci_msg(sci, SCI_SETUSETABS,          (uptr_t)use_t, 0);
-        sci_msg(sci, SCI_SETCARETLINEVISIBLE, (uptr_t)g_prefs.highlight_current_line, 0);
-        sci_msg(sci, SCI_SETCARETWIDTH,       (uptr_t)g_prefs.caret_width, 0);
-        sci_msg(sci, SCI_SETCARETPERIOD,      (uptr_t)g_prefs.caret_blink_rate, 0);
-        sci_msg(sci, SCI_SETENDATLASTLINE,    g_prefs.scroll_beyond_last_line ? 0 : 1, 0);
-        sci_msg(sci, SCI_SETZOOM,             (uptr_t)g_prefs.zoom_level, 0);
-
-        /* Wrap + virtual space + drag/drop */
-        sci_msg(sci, SCI_SETWRAPMODE,         g_prefs.word_wrap ? 1 : 0, 0);
-        sci_msg(sci, SCI_SETVIRTUALSPACEOPTIONS,
-                g_prefs.virtual_space ? (SCVS_RECTANGULARSELECTION | SCVS_USERACCESSIBLE) : 0, 0);
-        /* Drag/drop disable not exposed by Scintilla as a single message;
-         * setting would require GTK widget-level drag-source unset. Skip. */
-        (void)0;
-
-        /* Margins: line-number, bookmark, fold */
-        sci_msg(sci, SCI_SETMARGINWIDTHN, 0,
-                g_prefs.show_line_numbers ? 40 : 0);
-        sci_msg(sci, SCI_SETMARGINWIDTHN, 1,
-                g_prefs.show_bookmark_margin ? 16 : 0);
-
-        /* Whitespace + EOL display */
-        sci_msg(sci, SCI_SETVIEWWS,    g_prefs.show_whitespace ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE, 0);
-        sci_msg(sci, SCI_SETVIEWEOL,   g_prefs.show_eol ? 1 : 0, 0);
-
-        /* Edge marker */
-        sci_msg(sci, SCI_SETEDGEMODE,   (uptr_t)g_prefs.edge_mode, 0);
-        sci_msg(sci, SCI_SETEDGECOLUMN, (uptr_t)g_prefs.edge_column, 0);
-
-        /* Margin padding (Scintilla calls this "margin left/right" inside the view) */
-        sci_msg(sci, SCI_SETMARGINLEFT,  0, g_prefs.padding_left);
-        sci_msg(sci, SCI_SETMARGINRIGHT, 0, g_prefs.padding_right);
-
-        /* P3 — newly-wired prefs. */
-        sci_msg(sci, SCI_SETBACKSPACEUNINDENTS, g_prefs.backspace_unindent ? 1 : 0, 0);
-        /* GAP-39 — Tab/Shift+Tab indent/outdent line content. Scintilla's
-         * default is already 1; set explicitly so it can't regress (the
-         * macOS port lost Shift+Tab outdent by tying this to the
-         * backspace-unindent pref — af62a97 #201). */
-        sci_msg(sci, SCI_SETTABINDENTS, 1, 0);
-        /* GAP-52 — user Scintilla-command key overrides (shortcuts.xml
-         * ScintillaKeys) land in this editor's live keymap. */
-        {
-            extern void shortcutmap_apply_sci_overrides(GtkWidget *sci);
-            shortcutmap_apply_sci_overrides(sci);
-        }
-        sci_msg(sci, SCI_SETFONTQUALITY,        (uptr_t)g_prefs.font_quality, 0);
-        /* Copy/cut whole line when nothing is selected. SCI_COPYALLOWLINE
-         * is a per-call message in Scintilla, not a setter — we rebind the
-         * Cmd+C/Cmd+X behavior in the keypress handler instead. */
-        (void)0;
-
-        /* Fold marker style. SC_MARKNUM_FOLDER/FOLDEROPEN markers
-         * determine the visual style of the fold margin. */
-        int fopen, fclose;
-        switch (g_prefs.fold_style) {
-        case 1:  fopen = SC_MARK_CIRCLEMINUS; fclose = SC_MARK_CIRCLEPLUS;  break;
-        case 2:  fopen = SC_MARK_ARROWDOWN;   fclose = SC_MARK_ARROW;       break;
-        case 3:  fopen = SC_MARK_MINUS;       fclose = SC_MARK_PLUS;        break;
-        case 4:  fopen = SC_MARK_EMPTY;       fclose = SC_MARK_EMPTY;       break;
-        default: fopen = SC_MARK_BOXMINUS;    fclose = SC_MARK_BOXPLUS;     break;
-        }
-        sci_msg(sci, SCI_MARKERDEFINE, SC_MARKNUM_FOLDER,     fclose);
-        sci_msg(sci, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPEN, fopen);
-        /* Line-number margin width style: dynamic adjusts to digit count. */
-        if (g_prefs.show_line_numbers && g_prefs.line_num_dyn_width) {
-            sptr_t ln = sci_msg(sci, SCI_GETLINECOUNT, 0, 0);
-            int digits = (ln >= 100000) ? 6 : (ln >= 10000) ? 5 : (ln >= 1000) ? 4 : 3;
-            sci_msg(sci, SCI_SETMARGINWIDTHN, 0, digits * 10);
-        }
-
-        apply_line_spacing(sci);
+        if (dref->sci) apply_prefs_to_view(dref->sci, cjk_flip);
     }
     g_ptr_array_free(docs, TRUE);
     statusbar_update_from_sci(
         sci_of_page(gtk_notebook_get_current_page(GTK_NOTEBOOK(s_notebook))));
+    /* GAP-150 — pref toggles (word wrap, show-WS, …) drive menu checks. */
+    { extern void main_menu_state_sync(void); main_menu_state_sync(); }
 }
 
 /* Called from prefs.c to refresh all window titles */
@@ -3681,6 +5103,10 @@ void editor_reapply_styles(void)
         stylestore_apply_default(sci);
         sci_msg(sci, SCI_STYLECLEARALL, 0, 0);
         stylestore_apply_global(sci);
+        /* GAP-149 — a theme/font change alters STYLE_LINENUMBER metrics;
+         * refit the margin with the new font (macOS funnels this through
+         * applyPreferencesFromDefaults). */
+        recompute_line_margin(sci);
         if (lang && strncmp(lang, "udl:", 4) == 0) {
             /* GAP-97 — a theme toggle may want the OTHER variant of a
              * multi-variant UDL (the markdown light/dark pair). Re-resolve
@@ -3767,14 +5193,103 @@ void editor_goto_line_dialog(void)
     gtk_widget_destroy(dlg);
 }
 
+/* GAP-131 (macOS fbb0323 / Windows Searching::displaySectionCentered,
+ * FindReplaceDlg.cpp — issue #289): SCI_SCROLLCARET scrolls the minimum
+ * distance, parking an off-screen match on the very last visible line,
+ * behind the horizontal scrollbar. Instead: unfold the match's lines,
+ * jump-scroll the target line to the vertical middle when it is
+ * off-screen (and do nothing when it already shows — no jarring
+ * re-scroll), make the whole match visible horizontally, then select it
+ * with the caret at the appropriate end. One shared helper for every
+ * reveal site. */
+void editor_display_section_centered(GtkWidget *sci, sptr_t pos_start,
+                                     sptr_t pos_end, gboolean downwards)
+{
+    if (!sci) return;
+
+    /* Make sure target lines are unfolded. */
+    sci_msg(sci, SCI_ENSUREVISIBLE,
+            (uptr_t)sci_msg(sci, SCI_LINEFROMPOSITION, (uptr_t)pos_start, 0), 0);
+    sci_msg(sci, SCI_ENSUREVISIBLE,
+            (uptr_t)sci_msg(sci, SCI_LINEFROMPOSITION, (uptr_t)pos_end, 0), 0);
+
+    /* Jump-scroll to center if the position is out of view. Searching up,
+     * the beginning of the (possibly multiline) match matters; searching
+     * down, the end. */
+    sptr_t anchor_pos = downwards ? pos_end : pos_start;
+    sptr_t anchor_line = sci_msg(sci, SCI_LINEFROMPOSITION,
+                                 (uptr_t)anchor_pos, 0);
+    sci_msg(sci, SCI_SETVISIBLEPOLICY, CARET_JUMPS | CARET_EVEN, 0);
+    sci_msg(sci, SCI_ENSUREVISIBLEENFORCEPOLICY, (uptr_t)anchor_line, 0);
+    sci_msg(sci, SCI_GOTOPOS, (uptr_t)anchor_pos, 0);
+    sci_msg(sci, SCI_SETVISIBLEPOLICY, CARET_EVEN, 0);
+    sci_msg(sci, SCI_ENSUREVISIBLEENFORCEPOLICY, (uptr_t)anchor_line, 0);
+
+    /* Adjust so the entire match is visible — primarily horizontally. */
+    sci_msg(sci, SCI_SCROLLRANGE, (uptr_t)pos_start, pos_end);
+
+    /* Don't start/end the selection mid-character or inside a CR/LF pair
+     * (stale search results after later document edits). */
+    if (pos_start > 0) {
+        pos_start = sci_msg(sci, SCI_POSITIONBEFORE, (uptr_t)pos_start, 0);
+        pos_start = sci_msg(sci, SCI_POSITIONAFTER,  (uptr_t)pos_start, 0);
+    }
+    if (pos_end > 0) {
+        pos_end = sci_msg(sci, SCI_POSITIONBEFORE, (uptr_t)pos_end, 0);
+        pos_end = sci_msg(sci, SCI_POSITIONAFTER,  (uptr_t)pos_end, 0);
+    }
+
+    /* Caret at the result's end, selection over the result. */
+    sci_msg(sci, SCI_GOTOPOS, (uptr_t)pos_end, 0);
+    sci_msg(sci, SCI_SETANCHOR, (uptr_t)pos_start, 0);
+
+    /* Column memory: a first up/down arrow keeps the match's column. */
+    sci_msg(sci, SCI_CHOOSECARETX, 0, 0);
+}
+
 void editor_open_and_goto(const char *path, int line)
 {
-    editor_open_path(path);
-    NppDoc *doc = editor_current_doc();
-    if (doc && line > 0) {
-        sci_msg(doc->sci, SCI_GOTOLINE,    (uptr_t)(line - 1), 0);
-        sci_msg(doc->sci, SCI_SCROLLCARET, 0, 0);
-        gtk_widget_grab_focus(doc->sci);
+    if (!path || !*path) return;
+
+    /* GAP-117 (macOS 3c6854a): resolve the result's origin first. Disk
+     * results always carry absolute paths; results recorded from unsaved
+     * tabs carry the tab's DISPLAY NAME ("new 1"). Funneling a display
+     * name into editor_open_path created a bogus buffer named "new 1" and
+     * then jumped the line in it — the wrong document. Absolute paths
+     * open from disk with the line jump gated on the open having
+     * succeeded; anything else activates the matching untitled tab
+     * (Windows NPP behaviour — untitled names are unique per window),
+     * and a result whose tab has closed since the search beeps. */
+    NppDoc *target = NULL;
+    if (g_path_is_absolute(path)) {
+        editor_open_path(path);
+        NppDoc *doc = editor_current_doc();
+        if (doc && doc->filepath && strcmp(doc->filepath, path) == 0)
+            target = doc;
+    } else {
+        GPtrArray *docs = editor_all_docs();
+        for (guint i = 0; i < docs->len; i++) {
+            NppDoc *d = g_ptr_array_index(docs, i);
+            char buf[128];
+            if (d && !d->filepath &&
+                strcmp(editor_doc_display_name(d, buf, sizeof buf), path) == 0) {
+                editor_activate_doc(d);
+                target = d;
+                break;
+            }
+        }
+        g_ptr_array_free(docs, TRUE);
+        if (!target) { npp_beep(); return; }
+    }
+    if (target && line > 0) {
+        /* GAP-131 — center the target line when off-screen (macOS
+         * fbb0323; Windows Finder::notify does the same). */
+        sptr_t ls = sci_msg(target->sci, SCI_POSITIONFROMLINE,
+                            (uptr_t)(line - 1), 0);
+        sptr_t le = sci_msg(target->sci, SCI_GETLINEENDPOSITION,
+                            (uptr_t)(line - 1), 0);
+        editor_display_section_centered(target->sci, ls, le, TRUE);
+        gtk_widget_grab_focus(target->sci);
     }
 }
 
@@ -3860,7 +5375,7 @@ gboolean editor_rename(void)
             if (nn && *nn && g_strcmp0(nn, cur) != 0) {
                 g_free(doc->custom_name);
                 doc->custom_name = g_strdup(nn);
-                refresh_tab_label(editor_current_page());
+                refresh_tab_label_for(doc->sci);
                 update_window_title();
                 main_doclist_refresh();
                 renamed = TRUE;
@@ -3908,7 +5423,7 @@ gboolean editor_rename(void)
                 g_free(doc->filepath);
                 doc->filepath = new_path;
                 filewatch_start(doc);
-                refresh_tab_label(editor_current_page());
+                refresh_tab_label_for(doc->sci);
                 update_window_title();
                 main_recent_file_add(new_path);
                 main_doclist_refresh();

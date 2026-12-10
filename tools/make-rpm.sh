@@ -19,7 +19,7 @@
 # glibc >= 2.38 and GTK >= 4.14, i.e. Fedora 40+, RHEL/Alma/Rocky 10+,
 # openSUSE Leap 16+/Tumbleweed. The RHEL 9 generation cannot run it.
 #
-# Output: nextpad-plus-plus-<VER>-1.<arch>.rpm in the repo root.
+# Output: Nextpad++v<VER>_<debarch>.rpm in the repo root (deb-style name).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,10 +48,14 @@ trap 'rm -rf "$STAGE" "$TOP"' EXIT
 mkdir -p "$TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 
 echo "── Building Nextpad++ $VER ($ARCH, -j$JOBS)"
+XMLPREFIX=$(tools/build-libxml2-static.sh)   # static libxml2 (see the script)
 cmake -B build-pkg -S . \
       -DCMAKE_BUILD_TYPE=Release \
       -DNPP_RES_DIR=/usr/share/nextpad-plus-plus \
-      -DCMAKE_INSTALL_PREFIX=/usr
+      -DCMAKE_INSTALL_PREFIX=/usr \
+      -DNPP_LIBXML2_STATIC_PREFIX="$XMLPREFIX" \
+      -DNPP_STATIC_NCURSES=ON \
+      -DNPP_BUILD_TUI=ON
 cmake --build build-pkg -j"$JOBS"
 DESTDIR="$STAGE" cmake --install build-pkg > /dev/null
 
@@ -83,6 +87,19 @@ cat > "$TOP/SPECS/nextpad-plus-plus.spec" <<SPEC
 %define __os_install_post %{nil}
 %define _build_id_links none
 %global __brp_check_rpaths %{nil}
+# npp (the terminal editor) links ncursesw/tinfo. Debian-family ncurses
+# exports VERSIONED symbols (NCURSESW6_*, NCURSES6_TINFO_*), so elfdeps on
+# this build host generates versioned requires — which Fedora/RHEL/openSUSE
+# can never satisfy: their ncurses is built WITHOUT symbol versioning
+# (v1.1.1 launch-day report: dnf "nothing provides libncursesw.so.6
+# (NCURSESW6_5.1...)"). Filter ONLY the versioned forms; the bare soname
+# requires stay, so dnf still pulls ncurses-libs. NOTE bracket classes,
+# no backslashes: rpm macro expansion EATS backslash escapes, silently
+# turning the regex into one that never matches. At load, glibc binds the
+# versioned references against an unversioned library by name (one
+# "no version information available" note on stderr) — the standard trade
+# for one cross-distro rpm.
+%global __requires_exclude ^(libncursesw|libtinfo)[.]so[.]6[(]NCURSES
 
 Name:           nextpad-plus-plus
 Version:        $VER
@@ -91,6 +108,9 @@ Summary:        Multi-tab text editor (Linux port of Notepad++)
 License:        GPL-3.0-or-later
 URL:            https://nextpad.org
 BuildArch:      $ARCH
+# curl: ALL remote fetches (plugin catalog, UDL installs, update check)
+# spawn the curl binary — invisible to elfdeps, absent on stock desktops.
+Requires:       curl
 # unzip: Plugins Admin archive extraction. git: the Git side panel.
 Recommends:     unzip
 Recommends:     git
@@ -141,7 +161,16 @@ rpmbuild -bb "$TOP/SPECS/nextpad-plus-plus.spec" \
          --define "_topdir $TOP" \
          --quiet
 
-OUT="nextpad-plus-plus-${VER}-1.${ARCH}.rpm"
+# Output filename mirrors the .deb (Nextpad++v<VER>_<debarch>) so the
+# download listing is uniform; the package metadata inside keeps the
+# canonical rpm Name/arch (nextpad-plus-plus, aarch64/x86_64).
+case "$ARCH" in
+  aarch64) DEBARCH=arm64 ;;
+  x86_64)  DEBARCH=amd64 ;;
+  *)       DEBARCH="$ARCH" ;;
+esac
+mkdir -p dist   # all packaging scripts write to dist/ (see make-deb.sh)
+OUT="dist/Nextpad++v${VER}_${DEBARCH}.rpm"
 cp "$TOP/RPMS/$ARCH/"*.rpm "./$OUT"
 echo "── Built $OUT"
 rpm -qp --info "./$OUT" 2>/dev/null | sed -n '1,9p'

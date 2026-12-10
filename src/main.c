@@ -36,6 +36,8 @@
 #include "updatecheck.h"
 #include "updatecard.h"
 #include "recent.h"
+#include "langsmgr.h"
+#include "macrobatch.h"
 #include "session.h"
 #include "backup.h"
 #include "doclist.h"
@@ -54,6 +56,7 @@
 #include "charpanel.h"
 #include "cliphistory.h"
 #include "shortcutmap.h"
+#include "instance_router.h"
 #include "styleeditor.h"
 #include "columneditor.h"
 #include "run.h"
@@ -71,7 +74,64 @@
 #include "paths.h"
 #include "panel_frame.h"
 #include "theme.h"
+#ifdef GDK_WINDOWING_X11
+#include <gdk/x11/gdkx.h>
+#endif
+
+/* GH #7 — remember the window POSITION between sessions. GTK4 removed
+ * gtk_window_move/get_position by design (Wayland compositors own
+ * placement), so the compat shims stub them and only SIZE survived a
+ * restart — every launch let the WM drop the window wherever it liked.
+ * On X11 we can still do it with the same raw-Xlib route Move-to-Monitor
+ * uses. Device pixels both ways (capture AND restore go through raw X),
+ * so no scale conversion is needed. On Wayland this stays impossible for
+ * any app; we record the sentinel so restore skips cleanly. */
+#define NPP_POS_UNSET (-32768)
+static int s_restore_x = NPP_POS_UNSET, s_restore_y = NPP_POS_UNSET;
+
+static void npp_window_get_origin(GtkWindow *win, int *x, int *y)
+{
+    *x = NPP_POS_UNSET; *y = NPP_POS_UNSET;
+#ifdef GDK_WINDOWING_X11
+    GdkDisplay *d = gtk_widget_get_display(GTK_WIDGET(win));
+    GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(win));
+    if (!surf || !GDK_IS_X11_DISPLAY(d)) return;
+    Display *xd = gdk_x11_display_get_xdisplay(d);
+    Window   xw = gdk_x11_surface_get_xid(surf);
+    Window   root = DefaultRootWindow(xd), child;
+    int rx = 0, ry = 0;
+    if (XTranslateCoordinates(xd, xw, root, 0, 0, &rx, &ry, &child)) {
+        *x = rx; *y = ry;
+    }
+#else
+    (void)win;
+#endif
+}
+
+/* One-shot on the window's first map: the X surface only exists now. */
+static void on_window_first_map(GtkWidget *w, gpointer ud)
+{
+    (void)ud;
+    if (s_restore_x == NPP_POS_UNSET) return;
+#ifdef GDK_WINDOWING_X11
+    GdkDisplay *d = gtk_widget_get_display(w);
+    GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(w));
+    if (surf && GDK_IS_X11_DISPLAY(d)) {
+        Display *xd = gdk_x11_display_get_xdisplay(d);
+        XMoveWindow(xd, gdk_x11_surface_get_xid(surf),
+                    s_restore_x, s_restore_y);
+        XFlush(xd);
+    }
+#endif
+    s_restore_x = s_restore_y = NPP_POS_UNSET;
+    g_signal_handlers_disconnect_by_func(w, on_window_first_map, ud);
+}
+
+#ifdef GDK_WINDOWING_X11
+#include <X11/Xlib.h>
+#endif
 #include "udl_editor.h"
+#include "pastelinks.h"
 
 static const char *kAppId = "org.nextpad.NextpadPP";
 
@@ -297,10 +357,11 @@ static void apply_cli_flags_to_current(void)
 /* Window title                                                        */
 /* ------------------------------------------------------------------ */
 
-/* editor.c manages window title itself via its private update_window_title().
- * This symbol exists only so editor.c's forward declaration links; no need to
- * duplicate the logic here. */
-void main_refresh_title(void) { }
+/* GAP-152 — the "Show full path in title" pref's live-apply hook. The
+ * logic lives in editor.c update_window_title (it reads the pref); this
+ * was an empty stub, so the checkbox did nothing until the next tab
+ * switch (macOS applies immediately, MWC:11553). */
+void main_refresh_title(void) { editor_update_window_title(); }
 
 /* ------------------------------------------------------------------ */
 /* main_* callbacks expected by editor.c                               */
@@ -329,6 +390,7 @@ static GMenu *g_recent_menu = NULL;        /* Submenu rebuilt on every add/clear
 /* Q-fix: named macros section at the bottom of the Macro menu — refreshed
  * after every macro-save so newly-saved macros become playable. */
 static GMenu *g_named_macros_menu = NULL;
+void main_retranslate_menu(void);   /* defined later in this file */
 static void rebuild_macro_menu(void) {
     if (!g_named_macros_menu) return;
     g_menu_remove_all(g_named_macros_menu);
@@ -341,6 +403,11 @@ static void rebuild_macro_menu(void) {
         g_menu_append_item(g_named_macros_menu, mi);
         g_object_unref(mi);
     }
+    /* The menubar shows an i18n DEEP COPY of the model — mutating the
+     * live GMenu is invisible until a fresh copy is pushed (the
+     * set_update_badge idiom). Without this, saved macros only appeared
+     * after a restart (user report 2026-08-13). */
+    main_retranslate_menu();
 }
 static void action_macro_play_named(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a; (void)u;
@@ -428,6 +495,11 @@ static void populate_language_menu(GMenu *lang, const char *current_key);
 static char main_lang_letter_for_key(const char *key);
 void main_retranslate_menu(void);            /* defined later in this file */
 static GMenu *g_language_menu;   /* shared: menubar + status-bar popup */
+/* GAP-172 (macOS a5959dd #313) — the Encoding and EOL Conversion models
+ * are retained the same way so the status-bar tokens can pop the LIVE
+ * menus (checkmarks / enabling come from the shared actions). */
+static GMenu *g_encoding_menu;
+static GMenu *g_eol_menu;
 
 void main_sync_language_menu(const char *key) {
     if (!g_lang_action) return;
@@ -605,13 +677,14 @@ static void action_quit(GSimpleAction *a, GVariant *p, gpointer ud) {
     /* Capture window frame so the next launch restores it. */
     if (g_window) {
         int ww = 0, wh = 0, wx = 0, wy = 0;
-        gtk_window_get_size    (GTK_WINDOW(g_window), &ww, &wh);
-        gtk_window_get_position(GTK_WINDOW(g_window), &wx, &wy);
+        gtk_window_get_size(GTK_WINDOW(g_window), &ww, &wh);
+        npp_window_get_origin(GTK_WINDOW(g_window), &wx, &wy);  /* GH #7 */
         gboolean maxim = gtk_window_is_maximized(GTK_WINDOW(g_window));
         session_stash_geometry(ww, wh, wx, wy, maxim);
     }
-    /* P3 — only persist the session when the pref allows it. */
-    if (g_prefs.remember_session && !g_cli_nosession)
+    /* P3 — only persist the session when the pref allows it (GAP-132:
+     * one seam shared with the window-close route and editor.c). */
+    if (session_persistence_enabled())
         session_save();
     /* GAP-82/83 — final width/float capture + freeze, so teardown
      * hide-signals can't clobber the saved panel state. */
@@ -687,10 +760,27 @@ static void action_replace(GSimpleAction *a, GVariant *p, gpointer u) {
                      FW_TAB_REPLACE, NULL);
 }
 static void action_find_next(GSimpleAction *a, GVariant *p, gpointer u) {
-    (void)a; (void)p; (void)u; findreplace_find_next();
+    (void)a; (void)p; (void)u;
+    /* GAP-163c — search with the live tab state, not the options from
+     * the last button press. */
+    find_window_sync_options();
+    /* GAP-163h — F3 with nothing to search opens the Find window. */
+    if (!findreplace_has_needle()) {
+        find_window_show(g_window ? GTK_WINDOW(g_window) : NULL,
+                         FW_TAB_FIND, NULL);
+        return;
+    }
+    findreplace_find_next();
 }
 static void action_find_prev(GSimpleAction *a, GVariant *p, gpointer u) {
-    (void)a; (void)p; (void)u; findreplace_find_prev();
+    (void)a; (void)p; (void)u;
+    find_window_sync_options();
+    if (!findreplace_has_needle()) {
+        find_window_show(g_window ? GTK_WINDOW(g_window) : NULL,
+                         FW_TAB_FIND, NULL);
+        return;
+    }
+    findreplace_find_prev();
 }
 static void action_find_in_files(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a; (void)p; (void)u;
@@ -869,7 +959,11 @@ static void action_cut(GSimpleAction *a, GVariant *p, gpointer ud) {
     (void)a; (void)p; (void)ud; editor_cut();
 }
 static void action_copy(GSimpleAction *a, GVariant *p, gpointer ud) {
-    (void)a; (void)p; (void)ud; editor_copy();
+    (void)a; (void)p; (void)ud;
+    /* GAP-143 — the accel fires app-wide; give the Search Results
+     * panel first refusal when it owns the focus (macOS copy: hook). */
+    if (searchresults_copy_if_focused()) return;
+    editor_copy();
 }
 static void action_paste(GSimpleAction *a, GVariant *p, gpointer ud) {
     (void)a; (void)p; (void)ud; editor_paste();
@@ -907,16 +1001,14 @@ static void action_show_all_chars(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
     editor_set_show_all_chars(!g_prefs.show_whitespace);
 }
+/* GAP-165 — persisted, session-wide (were live per-view flips). */
 static void action_show_indent_guide(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
-    int cur = (int)sci_send(SCI_GETINDENTATIONGUIDES, 0, 0);
-    sci_send(SCI_SETINDENTATIONGUIDES, cur ? SC_IV_NONE : SC_IV_LOOKBOTH, 0);
+    editor_set_show_indent_guides(!g_prefs.show_indent_guides);
 }
 static void action_show_line_numbers(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
-    GtkWidget *s = current_sci(); if (!s) return;
-    int w = (int)scintilla_send_message(SCINTILLA(s), SCI_GETMARGINWIDTHN, 0, 0);
-    scintilla_send_message(SCINTILLA(s), SCI_SETMARGINWIDTHN, 0, w > 0 ? 0 : 40);
+    editor_set_show_line_numbers(!g_prefs.show_line_numbers);
 }
 static void action_show_wrap_symbol(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
@@ -1081,16 +1173,17 @@ static void action_ms_skip(GSimpleAction *a, GVariant *p, gpointer u) {
 /* G11.6 View → Word Wrap / Always on Top / Full Screen */
 static void action_word_wrap(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
-    int cur = (int)sci_send(SCI_GETWRAPMODE, 0, 0);
-    sci_send(SCI_SETWRAPMODE, cur ? SC_WRAP_NONE : SC_WRAP_WORD, 0);
+    editor_set_word_wrap(!g_prefs.word_wrap);   /* GAP-165 — persisted */
 }
 static void action_always_on_top(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
     if (!g_window) return;
     GtkWindow *w = GTK_WINDOW(g_window);
-    static gboolean s_above = FALSE;
-    s_above = !s_above;
-    gtk_window_set_keep_above(w, s_above);
+    gboolean above = !GPOINTER_TO_INT(
+        g_object_get_data(G_OBJECT(g_window), "npp-ontop"));
+    g_object_set_data(G_OBJECT(g_window), "npp-ontop",
+                      GINT_TO_POINTER(above));
+    gtk_window_set_keep_above(w, above);
 }
 static void action_fullscreen(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
@@ -1271,9 +1364,10 @@ static void action_help_cli_args(GSimpleAction *a, GVariant *p, gpointer u) {
         "  nextpad++ -lang python script.py\n"
         "  nextpad++ -r ~/project\n"
         "\n"
-        "The 'nextpad++' command comes from Help > Install nextpad++\n"
-        "Command Line Tool. After installing the package, 'Nextpad++' and\n"
-        "'nextpad-plus-plus' are on PATH as well.";
+        "The 'nextpad++' command comes from Help > Install Command Line\n"
+        "Tools… (which also installs 'npp', the terminal editor). After\n"
+        "installing the package, 'Nextpad++' and 'nextpad-plus-plus' are\n"
+        "on PATH as well.";
 
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
         i18n_translate("Command Line Arguments"),
@@ -1460,7 +1554,7 @@ static void action_help_about(GSimpleAction *a, GVariant *p, gpointer u) {
 
     /* The two facts specific to this port. */
     char *tech = g_markup_printf_escaped(
-        "Built on GTK %d.%d.%d with libadwaita, written in C11 — a full "
+        "Built on GTK %d.%d.%d, written in C11 — a full "
         "GTK4 application.\n\n"
         "Full Scintilla GTK4 support was added to Nextpad++ to make the "
         "application fully GTK4 (Scintilla %s, Lexilla %s).",
@@ -1502,6 +1596,9 @@ static void action_help_about(GSimpleAction *a, GVariant *p, gpointer u) {
  * ────────────────────────────────────────────────────────────────────── */
 
 typedef struct { const char *display; const char *key; } LangEntry;
+/* GAP-158 — the Indentation pane's per-language dropdown re-uses this
+ * table; prefs.c walks it via main_lang_entry(). */
+const char *main_lang_entry(int i, const char **key);
 static const LangEntry kLangs[] = {
     /* A */
     { "Ada",          "ada"        },
@@ -1626,6 +1723,13 @@ static const LangEntry kLangs[] = {
     /* Z */
     { "Zig",          "zig"        },
 };
+const char *main_lang_entry(int i, const char **key)
+{
+    if (i < 0 || i >= (int)G_N_ELEMENTS(kLangs)) return NULL;
+    if (key) *key = kLangs[i].key;
+    return kLangs[i].display;
+}
+
 static const int kLangsCount = (int)(sizeof(kLangs) / sizeof(kLangs[0]));
 
 /* GAP-112 — uppercased first letter of the display name whose key matches,
@@ -1779,50 +1883,72 @@ static void action_select_in_brackets(GSimpleAction *a, GVariant *p, gpointer u)
     }
 }
 
-/* Smart Highlight: mark all matches of the word under caret with INDIC 8
- * (Scintilla's "tag" indicator). Triggered from SCN_UPDATEUI in editor.c
- * (we add the call below). */
+/* GAP-134 — Smart Highlight (macOS updateSmartHighlight, EditorView.mm:
+ * 4114-4168): mark every occurrence of the selected text with indicator 8.
+ * Runs from editor.c's SCN_UPDATEUI (deferred to idle there — this
+ * backend delivers UPDATEUI from inside Editor::Paint, and mutating
+ * indicators mid-paint abandons the frame; the GAP-37 link lesson). */
 #define NPP_INDIC_SMARTHIGHLIGHT 8
 
-static void smarthighlight_update_now(GtkWidget *sci)
+gboolean main_large_file_allows(GtkWidget *sci, const char *feature);  /* below */
+
+void main_smarthighlight_update(GtkWidget *sci)
 {
     if (!sci) return;
     ScintillaObject *s = SCINTILLA(sci);
 
-    /* Clear previous highlights. */
+    /* One-time indicator styling per view — macOS styles once at editor
+     * setup (EditorView.mm:2386-2390); re-sending SETSTYLE every pass
+     * would dirty the view for nothing. Gold roundbox: macOS
+     * RGB(1.0, 0.85, 0) → BGR 0x00D9FF, alpha 80. */
+    if (!g_object_get_data(G_OBJECT(sci), "npp-sh-styled")) {
+        scintilla_send_message(s, SCI_INDICSETSTYLE, NPP_INDIC_SMARTHIGHLIGHT,
+                               INDIC_ROUNDBOX);
+        scintilla_send_message(s, SCI_INDICSETFORE,  NPP_INDIC_SMARTHIGHLIGHT,
+                               0x00D9FF);
+        scintilla_send_message(s, SCI_INDICSETALPHA, NPP_INDIC_SMARTHIGHLIGHT, 80);
+        g_object_set_data(G_OBJECT(sci), "npp-sh-styled", GINT_TO_POINTER(1));
+    }
+
+    /* Always clear FIRST, unconditionally (macOS rule) — this is also
+     * what retires Find-All-in-Current marks on the next selection
+     * change instead of leaving them stranded forever. */
     sptr_t doc_len = scintilla_send_message(s, SCI_GETLENGTH, 0, 0);
     scintilla_send_message(s, SCI_SETINDICATORCURRENT, NPP_INDIC_SMARTHIGHLIGHT, 0);
     scintilla_send_message(s, SCI_INDICATORCLEARRANGE, 0, doc_len);
 
-    /* If no selection, nothing to do. */
+    if (!g_prefs.smart_highlight) return;
+
+    /* Large-file gate (macOS: _largeFileMode && !allowSmartHilite —
+     * sweeping a multi-million-line buffer dominates wall time). */
+    if (!main_large_file_allows(sci, "smarthilite")) return;
+
+    /* Selection-driven: ≥ 2 chars, single line (macOS's no-newline test;
+     * the old 80-char cap was a Linux-only invention — macOS has none). */
     sptr_t sel_start = scintilla_send_message(s, SCI_GETSELECTIONSTART, 0, 0);
     sptr_t sel_end   = scintilla_send_message(s, SCI_GETSELECTIONEND,   0, 0);
-    if (sel_start == sel_end) return;
-    /* Cap to single-line selections of reasonable length. */
-    if (sel_end - sel_start < 2 || sel_end - sel_start > 80) return;
-    sptr_t line_start = scintilla_send_message(s, SCI_LINEFROMPOSITION, sel_start, 0);
-    sptr_t line_end   = scintilla_send_message(s, SCI_LINEFROMPOSITION, sel_end,   0);
-    if (line_start != line_end) return;
+    sptr_t sel_len   = sel_end - sel_start;
+    if (sel_len < 2) return;
+    if (scintilla_send_message(s, SCI_LINEFROMPOSITION, sel_start, 0) !=
+        scintilla_send_message(s, SCI_LINEFROMPOSITION, sel_end,   0)) return;
 
-    /* Configure the indicator style: box, semi-transparent, theme accent. */
-    scintilla_send_message(s, SCI_INDICSETSTYLE, NPP_INDIC_SMARTHIGHLIGHT,
-                           INDIC_ROUNDBOX);
-    scintilla_send_message(s, SCI_INDICSETFORE,  NPP_INDIC_SMARTHIGHLIGHT,
-                           0x00B0F0);  /* warm yellow-orange (BGR) */
-    scintilla_send_message(s, SCI_INDICSETALPHA, NPP_INDIC_SMARTHIGHLIGHT, 80);
-
-    /* Grab selected text. */
-    sptr_t sel_len = sel_end - sel_start;
     char *needle = g_malloc((gsize)sel_len + 1);
     scintilla_send_message(s, SCI_GETSELTEXT, 0, (sptr_t)needle);
 
-    /* Sweep document with SCI_SEARCHINTARGET. Flags driven by prefs:
-     * smart_hilite_case  → SCFIND_MATCHCASE  (default off — case-insensitive)
-     * smart_hilite_word  → SCFIND_WHOLEWORD  (default on  — whole-word only) */
+    /* Flags per prefs; both OFF = substring + case-insensitive (macOS
+     * issue #64 — the four toggle states stay orthogonal to the labels).
+     * Save/restore the global search state around the sweep — findreplace
+     * re-pushes its own flags per operation, but a plugin's in-flight
+     * target must not be clobbered by a caret move (GAP-133 lesson). */
+    sptr_t save_flags = scintilla_send_message(s, SCI_GETSEARCHFLAGS, 0, 0);
+    sptr_t save_ts    = scintilla_send_message(s, SCI_GETTARGETSTART, 0, 0);
+    sptr_t save_te    = scintilla_send_message(s, SCI_GETTARGETEND,   0, 0);
+
     int flags = 0;
     if (g_prefs.smart_hilite_case) flags |= SCFIND_MATCHCASE;
     if (g_prefs.smart_hilite_word) flags |= SCFIND_WHOLEWORD;
     scintilla_send_message(s, SCI_SETSEARCHFLAGS, (uptr_t)flags, 0);
+
     sptr_t cur = 0;
     while (cur < doc_len) {
         scintilla_send_message(s, SCI_SETTARGETRANGE, cur, doc_len);
@@ -1830,28 +1956,29 @@ static void smarthighlight_update_now(GtkWidget *sci)
                                             (uptr_t)sel_len, (sptr_t)needle);
         if (hit < 0) break;
         sptr_t end = scintilla_send_message(s, SCI_GETTARGETEND, 0, 0);
-        /* Don't re-mark the actual selection itself. */
-        if (hit != sel_start) {
+        if (end <= cur) break;               /* zero-width safety */
+        /* Don't re-mark the actual selection itself (macOS rule). */
+        if (hit != sel_start)
             scintilla_send_message(s, SCI_INDICATORFILLRANGE, hit, end - hit);
-        }
         cur = end;
     }
     g_free(needle);
+
+    scintilla_send_message(s, SCI_SETSEARCHFLAGS, (uptr_t)save_flags, 0);
+    scintilla_send_message(s, SCI_SETTARGETRANGE, save_ts, save_te);
 }
 
-/* Public hook callable from editor.c on SCN_UPDATEUI. */
-void main_smarthighlight_update(GtkWidget *sci) {
-    /* P3 — gate on the pref. When disabled, clear any active indicators
-     * so the visual state matches the toggle. */
-    if (!g_prefs.smart_highlight) {
-        if (sci) {
-            scintilla_send_message(SCINTILLA(sci), SCI_SETINDICATORCURRENT, 8, 0);
-            sptr_t len = scintilla_send_message(SCINTILLA(sci), SCI_GETLENGTH, 0, 0);
-            scintilla_send_message(SCINTILLA(sci), SCI_INDICATORCLEARRANGE, 0, len);
-        }
-        return;
+/* Live-apply hook for the three Searching-page checkboxes: re-run (or
+ * clear, when just disabled) on every open editor immediately instead of
+ * waiting for each tab's next selection change. */
+void main_smarthighlight_refresh_all(void)
+{
+    GPtrArray *docs = editor_all_docs();
+    for (guint i = 0; i < docs->len; i++) {
+        NppDoc *d = g_ptr_array_index(docs, i);
+        if (d && d->sci) main_smarthighlight_update(d->sci);
     }
-    smarthighlight_update_now(sci);
+    g_ptr_array_free(docs, TRUE);
 }
 
 /* ──────────────────────────────────────────────────────────────────────
@@ -2305,23 +2432,34 @@ static void action_insert_datetime_custom(GSimpleAction *a, GVariant *p, gpointe
 /* Paste-special (HTML / RTF source). GTK4 clipboard reads are async and
  * mime-typed: read the requested mime as a stream and splat the bytes into
  * Scintilla. */
+static void on_paste_mime_spliced(GObject *src, GAsyncResult *res, gpointer ud) {
+    GInputStream *in = G_INPUT_STREAM(ud);
+    GOutputStream *mem = G_OUTPUT_STREAM(src);
+    g_output_stream_splice_finish(mem, res, NULL);
+    gsize len = g_memory_output_stream_get_data_size(G_MEMORY_OUTPUT_STREAM(mem));
+    if (len) {
+        char *txt = g_strndup(g_memory_output_stream_get_data(
+                                  G_MEMORY_OUTPUT_STREAM(mem)), len);
+        sci_send(SCI_REPLACESEL, 0, (sptr_t)txt);
+        g_free(txt);
+    }
+    g_object_unref(mem);
+    g_object_unref(in);
+}
 static void on_paste_mime_ready(GObject *src, GAsyncResult *res, gpointer ud) {
     (void)ud;
     GInputStream *stream = gdk_clipboard_read_finish(GDK_CLIPBOARD(src),
                                                      res, NULL, NULL);
     if (!stream) return;
-    GByteArray *buf = g_byte_array_new();
-    guchar chunk[4096];
-    gssize n;
-    while ((n = g_input_stream_read(stream, chunk, sizeof chunk, NULL, NULL)) > 0)
-        g_byte_array_append(buf, chunk, (guint)n);
-    g_object_unref(stream);
-    if (buf->len) {
-        char *txt = g_strndup((const char *)buf->data, buf->len);
-        sci_send(SCI_REPLACESEL, 0, (sptr_t)txt);
-        g_free(txt);
-    }
-    g_byte_array_unref(buf);
+    /* Found with GAP-171: a synchronous g_input_stream_read loop here
+     * deadlocked — the X11 selection stream is fed by the same main loop
+     * this callback blocks (reproduced: Paste HTML hung the app with an
+     * xclip owner). Drain asynchronously into a memory stream instead,
+     * exactly like pastelinks' reader. */
+    GOutputStream *mem = g_memory_output_stream_new_resizable();
+    g_output_stream_splice_async(mem, stream,
+        G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE, G_PRIORITY_DEFAULT, NULL,
+        on_paste_mime_spliced, stream);
 }
 static void paste_special_mime(const char *mime) {
     GdkClipboard *cb = gdk_display_get_clipboard(gdk_display_get_default());
@@ -2336,6 +2474,165 @@ static void action_paste_html(GSimpleAction *a, GVariant *p, gpointer u) {
 static void action_paste_rtf(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
     paste_special_mime("text/rtf");
+}
+
+/* GAP-171 (macOS 48335e2, issue #299): Paste Special ▸ Paste with Hyperlinks.
+ * A browser copy carries text/plain, text/html and sometimes text/rtf; a
+ * normal paste keeps only the plain text, where anchor hrefs don't exist —
+ * links "vanish". This converts the HTML flavour (RTF as fallback, plain
+ * text as last resort) into readable text where every anchor becomes
+ * Markdown-style [text](url) — see pastelinks.c for the 1:1 walker port.
+ * Inserted via SCI_REPLACESEL: one undo step, read-only-safe, the same
+ * semantics as the sibling Paste Special commands; Ctrl-V is untouched.
+ *
+ * GTK4 clipboard reads are async, so the macOS if-chain becomes a chain of
+ * callbacks over one job: [source URL] → text/html → text/rtf → text.
+ *
+ * Source-URL side channel (macOS reads org.chromium.source-url /
+ * public.url to resolve relative hrefs): on Linux, Firefox exports
+ * text/x-moz-url-priv (its kURLPrivateMime — the copied page's URL,
+ * UTF-16) next to its HTML; Chromium's Linux clipboard code exports no
+ * source-URL flavour (org.chromium.source-url is macOS-only), so
+ * chromium/x-source-url is probed only in case a build starts offering
+ * it. Neither was checked against a live browser here (headless Xvfb +
+ * xclip only) — gdk_content_formats_to_string(gdk_clipboard_get_formats())
+ * is the way to re-verify. With no side channel available, relative
+ * hrefs stay verbatim, exactly like macOS with an empty base. */
+enum { kPasteLinksMaxHTML = 4 * 1024 * 1024 };   /* whole-page copies stay sane */
+
+typedef struct {
+    GdkClipboard *cb;
+    char         *base;     /* source URL for relative hrefs, may be NULL */
+    int           step;     /* 0 base, 1 html, 2 rtf */
+} PasteLinksJob;
+
+static void paste_links_step(PasteLinksJob *job);
+
+static void paste_links_done(PasteLinksJob *job, char *txt) {
+    if (txt && *txt) sci_send(SCI_REPLACESEL, 0, (sptr_t)txt);
+    else gdk_display_beep(gdk_display_get_default());   /* NSBeep */
+    g_free(txt);
+    g_free(job->base);
+    g_free(job);
+}
+
+static void on_paste_links_text(GObject *src, GAsyncResult *res, gpointer ud) {
+    PasteLinksJob *job = ud;
+    char *txt = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(src), res, NULL);
+    paste_links_done(job, txt);          /* plain fallback — or beep */
+}
+
+/* One flavour's bytes are in (NULL/0 when the owner doesn't offer it). */
+static void paste_links_consume(PasteLinksJob *job, const guchar *bytes, gsize len) {
+    char *txt = NULL;
+    if (job->step == 0) {
+        /* Firefox's x-moz-url-priv is "url" (sometimes "url\ntitle"), UTF-16. */
+        char *u = pastelinks_bytes_to_utf8(bytes, len);
+        if (u) {
+            char *nl = strchr(u, '\n');
+            if (nl) *nl = '\0';
+            g_strstrip(u);
+            if (*u) job->base = g_strdup(u);
+            g_free(u);
+        }
+    } else if (job->step == 1) {
+        if (len && len < kPasteLinksMaxHTML) {
+            char *html = pastelinks_bytes_to_utf8(bytes, len);
+            txt = pastelinks_from_html(html, -1, job->base);
+            g_free(html);
+        }
+    } else {
+        txt = pastelinks_from_rtf((const char *)bytes, (gssize)len);
+    }
+    if (txt) { paste_links_done(job, txt); return; }
+    job->step++;
+    paste_links_step(job);
+}
+
+static void on_paste_links_spliced(GObject *src, GAsyncResult *res, gpointer ud) {
+    PasteLinksJob *job = ud;
+    GOutputStream *mem = G_OUTPUT_STREAM(src);
+    g_output_stream_splice_finish(mem, res, NULL);
+    GBytes *b = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(mem));
+    g_object_unref(mem);
+    gsize len = 0;
+    const guchar *bytes = g_bytes_get_data(b, &len);
+    paste_links_consume(job, bytes, len);
+    g_bytes_unref(b);
+}
+
+/* The selection stream must be drained ASYNCHRONOUSLY: on X11 it is fed by
+ * SelectionNotify/INCR events that only arrive through the main loop, so a
+ * blocking g_input_stream_read() loop here deadlocks the app (verified
+ * under Xvfb with xclip owning text/html). */
+static void on_paste_links_mime(GObject *src, GAsyncResult *res, gpointer ud) {
+    PasteLinksJob *job = ud;
+    GInputStream *in = gdk_clipboard_read_finish(GDK_CLIPBOARD(src), res, NULL, NULL);
+    if (!in) { paste_links_consume(job, NULL, 0); return; }
+    GOutputStream *mem = g_memory_output_stream_new_resizable();
+    g_output_stream_splice_async(mem, in,
+                                 G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE |
+                                 G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
+                                 G_PRIORITY_DEFAULT, NULL, on_paste_links_spliced, job);
+    g_object_unref(in);
+}
+
+/* Ask only for flavours the owner advertises: GDK's X11 backend requests
+ * whatever target it is handed, and promiscuous owners (xclip) answer ANY
+ * target with their one payload — RTF would come back labelled text/html.
+ * A still-unfetched (empty) format list means "unknown" → ask anyway. */
+static gboolean paste_links_offered(GdkClipboard *cb, const char *mime) {
+    GdkContentFormats *f = gdk_clipboard_get_formats(cb);
+    gsize n = 0;
+    gdk_content_formats_get_mime_types(f, &n);
+    return n == 0 || gdk_content_formats_contain_mime_type(f, mime);
+}
+
+static void paste_links_step(PasteLinksJob *job) {
+    static const char *kHtml[] = { "text/html", NULL };
+    static const char *kRtf[]  = { "text/rtf", NULL };
+    for (;;) {
+        if (job->step == 1) {
+            if (paste_links_offered(job->cb, kHtml[0])) {
+                gdk_clipboard_read_async(job->cb, kHtml, G_PRIORITY_DEFAULT, NULL,
+                                         on_paste_links_mime, job);
+                return;
+            }
+            job->step = 2;
+        } else if (job->step == 2) {
+            if (paste_links_offered(job->cb, kRtf[0])) {
+                gdk_clipboard_read_async(job->cb, kRtf, G_PRIORITY_DEFAULT, NULL,
+                                         on_paste_links_mime, job);
+                return;
+            }
+            job->step = 3;
+        } else {
+            gdk_clipboard_read_text_async(job->cb, NULL, on_paste_links_text, job);
+            return;
+        }
+    }
+}
+
+static void action_paste_hyperlinks(GSimpleAction *a, GVariant *p, gpointer u) {
+    (void)a;(void)p;(void)u;
+    if (!current_sci()) return;          /* [self currentEditor] guard */
+    PasteLinksJob *job = g_new0(PasteLinksJob, 1);
+    job->cb = gdk_display_get_clipboard(gdk_display_get_default());
+    /* Only ask for a source URL the owner actually offers — an unmet
+     * read_async just errors, but it costs a round trip. */
+    static const char *const kBaseMimes[] = { "text/x-moz-url-priv", "chromium/x-source-url" };
+    GdkContentFormats *fmts = gdk_clipboard_get_formats(job->cb);
+    for (gsize i = 0; i < G_N_ELEMENTS(kBaseMimes); i++) {
+        if (gdk_content_formats_contain_mime_type(fmts, kBaseMimes[i])) {
+            const char *mimes[] = { kBaseMimes[i], NULL };
+            job->step = 0;
+            gdk_clipboard_read_async(job->cb, mimes, G_PRIORITY_DEFAULT, NULL,
+                                     on_paste_links_mime, job);
+            return;
+        }
+    }
+    job->step = 1;
+    paste_links_step(job);
 }
 static void action_copy_binary(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
@@ -2483,6 +2780,48 @@ static void action_view_in_custom(GSimpleAction *a, GVariant *p, gpointer u) {
 /* Q-fix View → Distraction Free Mode (matches macOS).
  * Toggles full-screen + hides menubar/toolbar/sidepanel/status for a clean
  * writing surface. Stores prior visibility on the window so we can restore. */
+/* GAP-154 — chrome widgets hidden by Post-It / Distraction Free.
+ * Filled during on_activate UI construction. */
+static GtkWidget *g_toolbar_widget   = NULL;
+static GtkWidget *g_statusbar_widget = NULL;
+static GtkWidget *g_menubar_hide_ref = NULL;   /* = g_menubar_widget */
+
+/* Recompute the window chrome from BOTH mode flags (macOS
+ * togglePostItMode / toggleDistractionFreeMode hide the same widget
+ * set; deriving from the flags keeps the two modes composable — leaving
+ * one while the other is active must not restore chrome). Restore
+ * follows the prefs (#183): tab bar and status bar return to their PREF
+ * state, never force-shown. Menubar: only Distraction Free hides it
+ * (macOS fullscreen auto-hides the system bar but reveals it on hover;
+ * our escape hatch is the Shift+F11 accel). Post-It keeps it — the
+ * macOS system menu bar stays reachable in Post-It. */
+static void chrome_update(void) {
+    if (!g_window) return;
+    GObject *w = G_OBJECT(g_window);
+    gboolean postit = GPOINTER_TO_INT(g_object_get_data(w, "npp-postit"));
+    gboolean dfree  = GPOINTER_TO_INT(g_object_get_data(w, "npp-dfree"));
+    gboolean hide = postit || dfree;
+    /* GAP-170 — Preferences ▸ Toolbar ▸ Hide: the modes hide, and the
+     * restore follows the pref (macOS 5c876f1 replaced its captured
+     * snapshots with kPrefShowToolbar so a change made while in a mode
+     * wins on exit). */
+    if (g_toolbar_widget)
+        gtk_widget_set_visible(g_toolbar_widget,
+                               !hide && g_prefs.show_toolbar);
+    if (g_statusbar_widget)
+        gtk_widget_set_visible(g_statusbar_widget,
+                               hide ? FALSE : g_prefs.show_status_bar);
+    editor_set_tab_bar_hidden_override(hide);
+    if (g_menubar_hide_ref)
+        gtk_widget_set_visible(g_menubar_hide_ref, !dfree);
+}
+
+/* GAP-170 — prefs.c (Toolbar ▸ Hide) and plugin.c (NPPM_HIDETOOLBAR)
+ * apply a toolbar-visibility change through the same chrome recompute. */
+void main_chrome_update(void) { chrome_update(); }
+
+/* View → Distraction Free (macOS toggleDistractionFreeMode): fullscreen
+ * + toolbar/status/tab/menu chrome hidden; restore honours prefs. */
 static void action_distraction_free(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
     if (!g_window) return;
@@ -2490,13 +2829,21 @@ static void action_distraction_free(GSimpleAction *a, GVariant *p, gpointer u) {
                                                     "npp-dfree"));
     on = !on;
     g_object_set_data(G_OBJECT(g_window), "npp-dfree", GINT_TO_POINTER(on));
+    chrome_update();
     if (on) gtk_window_fullscreen(GTK_WINDOW(g_window));
     else    gtk_window_unfullscreen(GTK_WINDOW(g_window));
 }
 
-/* Q-fix View → Post-It Mode (always-on-top + small floating window).
- * macOS togglePostItMode — we replicate the gist: pin window to top and
- * shrink it. Restoring undoes both. */
+/* View → Post-It Mode (macOS togglePostItMode): borderless sticky-note
+ * window — toolbar/status/tab chrome hidden (menubar stays so the mode
+ * can be left without the F12 accel), window undecorated, 3 px yellow
+ * frame. The macOS keep-above half (NSFloatingWindowLevel) has NO GTK4
+ * equivalent — gtk_window_set_keep_above is a documented no-op on
+ * GTK4/Wayland (same platform limit as Always on Top); still invoked
+ * so X11 environments that honour the hint via the compat layer keep
+ * whatever the WM offers. */
+static GtkCssProvider *g_postit_css = NULL;
+
 static void action_post_it(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
     if (!g_window) return;
@@ -2504,8 +2851,20 @@ static void action_post_it(GSimpleAction *a, GVariant *p, gpointer u) {
                                                     "npp-postit"));
     on = !on;
     g_object_set_data(G_OBJECT(g_window), "npp-postit", GINT_TO_POINTER(on));
+    chrome_update();
+    gtk_window_set_decorated(GTK_WINDOW(g_window), !on);
+    if (!g_postit_css) {
+        g_postit_css = gtk_css_provider_new();
+        /* macOS: 3 px border, colour (1.0, 0.85, 0.3). */
+        gtk_css_provider_load_from_data(g_postit_css,
+            "window.npp-postit { border: 3px solid rgb(255,217,77); }", -1);
+        gtk_style_context_add_provider_for_display(
+            gdk_display_get_default(), GTK_STYLE_PROVIDER(g_postit_css),
+            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    if (on) gtk_widget_add_css_class(GTK_WIDGET(g_window), "npp-postit");
+    else    gtk_widget_remove_css_class(GTK_WIDGET(g_window), "npp-postit");
     gtk_window_set_keep_above(GTK_WINDOW(g_window), on);
-    if (on) gtk_window_resize(GTK_WINDOW(g_window), 360, 280);
 }
 
 /* Q-fix View → Hide Line Marks (toggle the bookmark margin width). */
@@ -2516,7 +2875,7 @@ static void action_hide_line_marks(GSimpleAction *a, GVariant *p, gpointer u) {
     sptr_t cur = scintilla_send_message(SCINTILLA(doc->sci),
         SCI_GETMARGINWIDTHN, 1, 0);
     scintilla_send_message(SCINTILLA(doc->sci),
-        SCI_SETMARGINWIDTHN, 1, cur > 0 ? 0 : 16);
+        SCI_SETMARGINWIDTHN, 1, cur > 0 ? 0 : 9);
 }
 
 /* Q-fix View → Synchronize Scrolling. Pre-existing placeholders in toolbar.c
@@ -2605,6 +2964,7 @@ static void action_udl_collection(GSimpleAction *a, GVariant *p, gpointer u) {
 
 /* Q-align Settings → Import submenu (macOS parity). Both forms open a
  * file picker; the chosen file is copied into the appropriate user dir. */
+static void npp_info_dialog(const char *msg, const char *detail);
 static void import_to_user_dir(const char *subdir, const char *title) {
     GtkWidget *p = gtk_file_chooser_dialog_new(title,
         g_window ? GTK_WINDOW(g_window) : NULL,
@@ -2616,19 +2976,51 @@ static void import_to_user_dir(const char *subdir, const char *title) {
         GSList *files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(p));
         gchar *dst_dir = npp_user_file(subdir, "");
         g_mkdir_with_parents(dst_dir, 0755);
+        /* GAP-178 (macOS d0ba68b importStyleTheme:) — report failures
+         * instead of silently doing nothing, treat "already lives here"
+         * as installed rather than as a copy, and open the Style
+         * Configurator afterwards so the theme can be picked. The
+         * copy itself was already safe here: the source is read fully
+         * before g_file_set_contents' atomic temp+rename write, so a
+         * failed import never destroys the theme it would replace. */
+        int imported = 0, already = 0;
+        GString *failures = g_string_new(NULL);
+        gchar   *first_reason = NULL;
         for (GSList *it = files; it; it = it->next) {
             gchar *src = it->data;
             gchar *base = g_path_get_basename(src);
             gchar *dst = g_build_filename(dst_dir, base, NULL);
-            gchar *body = NULL; gsize len = 0;
-            if (g_file_get_contents(src, &body, &len, NULL)) {
-                g_file_set_contents(dst, body, len, NULL);
-                g_free(body);
+            GFile *fs = g_file_new_for_path(src), *fd = g_file_new_for_path(dst);
+            gchar *body = NULL; gsize len = 0; GError *err = NULL;
+            if (g_file_equal(fs, fd)) {
+                already++;
+            } else if (g_file_get_contents(src, &body, &len, &err) &&
+                       g_file_set_contents(dst, body, len, &err)) {
+                imported++;
+            } else {
+                if (failures->len) g_string_append(failures, ", ");
+                g_string_append(failures, base);
+                if (!first_reason && err) first_reason = g_strdup(err->message);
             }
+            g_clear_error(&err);
+            g_free(body);
+            g_object_unref(fs); g_object_unref(fd);
             g_free(dst); g_free(base);
         }
         g_slist_free_full(files, g_free);
         g_free(dst_dir);
+        if (failures->len) {
+            gchar *list = g_strdup_printf(i18n_translate("Could not import: %s"),
+                                          failures->str);
+            gchar *detail = first_reason
+                ? g_strdup_printf("%s\n\n%s", list, first_reason) : g_strdup(list);
+            npp_info_dialog(i18n_translate(title), detail);
+            g_free(detail); g_free(list);
+        }
+        g_string_free(failures, TRUE);
+        g_free(first_reason);
+        if ((imported > 0 || already > 0) && g_strcmp0(subdir, "themes") == 0)
+            styleeditor_show(GTK_WIDGET(g_window), on_styles_applied);
     }
     gtk_widget_destroy(p);
 }
@@ -2638,7 +3030,7 @@ static void action_import_plugin(GSimpleAction *a, GVariant *p, gpointer u) {
 }
 static void action_import_style_theme(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
-    import_to_user_dir("themes", "Import Style Theme XML");
+    import_to_user_dir("themes", "Import Style Theme");
 }
 
 /* Q-align Run menu helpers (macOS parity per 11-run_menu.png).
@@ -2682,6 +3074,154 @@ static void action_wikipedia_search(GSimpleAction *a, GVariant *p, gpointer u) {
                            url, GDK_CURRENT_TIME, NULL);
     g_free(url); g_free(esc); g_free(word);
 }
+/* ── GAP-96 — Window menu (macOS MenuBuilder.mm:946-971) ─────────────── */
+
+/* "Windows…" — the macOS showWindowsList: panel (MWC:6678-6790): a
+ * 540x300 resizable modal listing every open document across the
+ * primary and both split notebooks — File Name / Type / Path columns —
+ * with Activate (default, double-click too) and Close. */
+static void action_windows_list(GSimpleAction *a, GVariant *p, gpointer u) {
+    (void)a;(void)p;(void)u;
+    GPtrArray *docs = editor_all_docs();
+    if (!docs || docs->len == 0) { if (docs) g_ptr_array_free(docs, TRUE); return; }
+
+    GtkWidget *dlg = gtk_dialog_new_with_buttons(
+        i18n_translate("Windows"),
+        g_window ? GTK_WINDOW(g_window) : NULL,
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        i18n_translate("_Close"),   GTK_RESPONSE_CLOSE,
+        i18n_translate("Activate"), GTK_RESPONSE_ACCEPT,
+        NULL);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 540, 300);
+    gtk_window_set_resizable(GTK_WINDOW(dlg), TRUE);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
+
+    /* store: name, ext, path, doc pointer */
+    GtkListStore *ls = gtk_list_store_new(4, G_TYPE_STRING, G_TYPE_STRING,
+                                          G_TYPE_STRING, G_TYPE_POINTER);
+    for (guint d = 0; d < docs->len; d++) {
+        NppDoc *doc = g_ptr_array_index(docs, d);
+        char name[256];
+        editor_doc_display_name(doc, name, sizeof(name));
+        gchar *disp = g_strdup_printf("%s%s", doc->modified ? "*" : "", name);
+        const char *dot = strrchr(name, '.');
+        const char *ext = (dot && dot != name) ? dot + 1 : "";
+        GtkTreeIter it;
+        gtk_list_store_append(ls, &it);
+        gtk_list_store_set(ls, &it, 0, disp, 1, ext,
+                           2, doc->filepath ? doc->filepath : "", 3, doc, -1);
+        g_free(disp);
+    }
+    g_ptr_array_free(docs, TRUE);
+
+    GtkWidget *tv = gtk_tree_view_new_with_model(GTK_TREE_MODEL(ls));
+    g_object_unref(ls);
+    gtk_tree_selection_set_mode(
+        gtk_tree_view_get_selection(GTK_TREE_VIEW(tv)),
+        GTK_SELECTION_MULTIPLE);   /* macOS allowsMultipleSelection */
+    struct { const char *title; int col; int width; } cols[] = {
+        { "File Name", 0, 160 }, { "Type", 1, 60 }, { "Path", 2, 260 },
+    };
+    for (guint c = 0; c < G_N_ELEMENTS(cols); c++) {
+        GtkCellRenderer *r = gtk_cell_renderer_text_new();
+        if (cols[c].col == 2)
+            g_object_set(r, "ellipsize", PANGO_ELLIPSIZE_MIDDLE, NULL);
+        GtkTreeViewColumn *cc = gtk_tree_view_column_new_with_attributes(
+            i18n_translate(cols[c].title), r, "text", cols[c].col, NULL);
+        gtk_tree_view_column_set_resizable(cc, TRUE);
+        gtk_tree_view_column_set_fixed_width(cc, cols[c].width);
+        gtk_tree_view_append_column(GTK_TREE_VIEW(tv), cc);
+    }
+    /* Select the first row like macOS. */
+    {
+        GtkTreePath *tp = gtk_tree_path_new_first();
+        gtk_tree_view_set_cursor(GTK_TREE_VIEW(tv), tp, NULL, FALSE);
+        gtk_tree_path_free(tp);
+    }
+    /* Double-click = Activate (macOS doubleAction). */
+    g_signal_connect_swapped(tv, "row-activated",
+        G_CALLBACK(gtk_widget_activate_default), dlg);
+
+    GtkWidget *sw = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(sw, TRUE);
+    gtk_widget_set_margin_start(sw, 8);
+    gtk_widget_set_margin_end(sw, 8);
+    gtk_widget_set_margin_top(sw, 8);
+    gtk_widget_set_margin_bottom(sw, 8);
+    gtk_container_add(GTK_CONTAINER(sw), tv);
+    gtk_container_add(GTK_CONTAINER(
+        gtk_dialog_get_content_area(GTK_DIALOG(dlg))), sw);
+    gtk_widget_show_all(dlg);
+
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+        GtkTreeModel *m = NULL;
+        GList *rows = gtk_tree_selection_get_selected_rows(
+            gtk_tree_view_get_selection(GTK_TREE_VIEW(tv)), &m);
+        if (rows) {   /* first selected row, like macOS selectedRow */
+            GtkTreeIter it;
+            if (gtk_tree_model_get_iter(m, &it, (GtkTreePath *)rows->data)) {
+                gpointer doc = NULL;
+                gtk_tree_model_get(m, &it, 3, &doc, -1);
+                /* Dialog is modal: the doc set cannot change while
+                 * it is open, so the pointer is still live. */
+                if (doc)
+                    editor_activate_doc((NppDoc *)doc);
+            }
+            g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
+        }
+    }
+    gtk_widget_destroy(dlg);
+}
+
+/* "New Window" — macOS openNewWindow (⇧⌘N). One process per window on
+ * this port: spawn ourselves with -multiInst so the instance is
+ * separate and -nosession so it neither restores nor saves the session
+ * (the primary window remains the session owner). */
+static void action_new_window(GSimpleAction *a, GVariant *p, gpointer u) {
+    (void)a;(void)p;(void)u;
+    char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (n <= 0) return;
+    self[n] = '\0';
+    const char *argv[] = { self, "-multiInst", "-nosession", NULL };
+    g_spawn_async(NULL, (gchar **)argv, NULL, G_SPAWN_SEARCH_PATH,
+                  NULL, NULL, NULL, NULL);
+}
+
+/* "Move to Monitor N" — the Linux-sensible cousin of macOS's
+ * "Move to <display>" items. X11 only: Wayland offers no API to
+ * position toplevels (same platform limit as Always-on-Top), so the
+ * submenu is only built when running on X11 with >1 monitor. */
+static void action_move_to_monitor(GSimpleAction *a, GVariant *p, gpointer u) {
+    (void)a;(void)u;
+#ifdef GDK_WINDOWING_X11
+    if (!g_window || !p) return;
+    int want = (int)g_variant_get_int32(p);
+    GdkDisplay *d = gtk_widget_get_display(GTK_WIDGET(g_window));
+    if (!GDK_IS_X11_DISPLAY(d)) return;
+    GListModel *mons = gdk_display_get_monitors(d);
+    if (want < 0 || (guint)want >= g_list_model_get_n_items(mons)) return;
+    GdkMonitor *mon = g_list_model_get_item(mons, (guint)want);
+    GdkRectangle geo;
+    gdk_monitor_get_geometry(mon, &geo);
+    int scale = gdk_monitor_get_scale_factor(mon);
+    GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(g_window));
+    if (surf) {
+        Display *xd = gdk_x11_display_get_xdisplay(d);
+        Window   xw = gdk_x11_surface_get_xid(surf);
+        /* geometry is in logical px; X wants device px. +48 offset keeps
+         * the title bar reachable under any panel/dock. */
+        XMoveWindow(xd, xw, (geo.x + 48) * scale, (geo.y + 48) * scale);
+        XFlush(xd);
+    }
+    g_object_unref(mon);
+#else
+    (void)p;
+#endif
+}
+
 static void action_open_in_new_instance(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
     gchar *path = current_selection_or_word(); if (!path) return;
@@ -2719,6 +3259,173 @@ static void action_modify_shortcut_macro(GSimpleAction *a, GVariant *p, gpointer
     if (app) g_action_group_activate_action(G_ACTION_GROUP(app),
                                             "shortcut-map", NULL);
 }
+/* GAP-145 — a saved Run-menu command (target = the command text). */
+static void action_run_saved(GSimpleAction *a, GVariant *p, gpointer u) {
+    (void)a; (void)u;
+    const char *cmd = p ? g_variant_get_string(p, NULL) : NULL;
+    if (!cmd || !*cmd) return;
+    NppDoc *d = editor_current_doc();
+    run_execute(g_window ? GTK_WINDOW(g_window) : NULL, cmd,
+                d ? d->filepath : NULL);
+}
+/* ── GAP-150 — menu checkmarks + context enable/disable ──────────────
+ * GTK renders a check for stateful boolean actions and dims disabled
+ * ones; macOS gets both lazily via validateUserInterfaceItem. Here the
+ * single source of truth is main_menu_state_sync(), invoked from: app
+ * startup, an after-activate hook on every toggle action, tab switch
+ * (editor.c on_switch_page), editor_apply_prefs, and the toolbar's
+ * macro record buttons. */
+
+static void menu_sync_state(GActionMap *am, const char *name, gboolean on)
+{
+    GAction *a = g_action_map_lookup_action(am, name);
+    if (a) g_simple_action_set_state(G_SIMPLE_ACTION(a),
+                                     g_variant_new_boolean(on));
+}
+static void menu_sync_enabled(GActionMap *am, const char *name, gboolean en)
+{
+    GAction *a = g_action_map_lookup_action(am, name);
+    if (a) g_simple_action_set_enabled(G_SIMPLE_ACTION(a), en);
+}
+
+void main_menu_state_sync(void)
+{
+    GApplication *app = g_application_get_default();
+    if (!app) return;
+    GActionMap *am = G_ACTION_MAP(app);
+
+    NppDoc *d = editor_current_doc();
+    GtkWidget *sci = (d && d->sci) ? d->sci : NULL;
+    gboolean have  = sci != NULL;
+    gboolean rec   = macro_is_recording();
+    gboolean split = editor_split_active();
+
+    /* ── checkmarks ── */
+    /* GAP-165 — word wrap / line numbers / indent guides are persisted
+     * prefs now; the checks read g_prefs like the Show-* family. */
+    menu_sync_state(am, "word-wrap",        g_prefs.word_wrap);
+    menu_sync_state(am, "show-ws",          g_prefs.show_whitespace);
+    menu_sync_state(am, "show-eol",         g_prefs.show_eol);
+    menu_sync_state(am, "show-all-chars",
+                    g_prefs.show_whitespace && g_prefs.show_eol);
+    menu_sync_state(am, "show-line-numbers", g_prefs.show_line_numbers);
+    menu_sync_state(am, "toggle-tab-bar-wrap", g_prefs.tab_bar_wrap);
+    menu_sync_state(am, "spell-toggle",     spell_is_enabled());
+
+    if (g_window) {
+        GObject *w = G_OBJECT(g_window);
+        menu_sync_state(am, "always-on-top",
+            GPOINTER_TO_INT(g_object_get_data(w, "npp-ontop")) != 0);
+        menu_sync_state(am, "post-it",
+            GPOINTER_TO_INT(g_object_get_data(w, "npp-postit")) != 0);
+        menu_sync_state(am, "distraction-free",
+            GPOINTER_TO_INT(g_object_get_data(w, "npp-dfree")) != 0);
+        menu_sync_state(am, "sync-scroll-v",
+            GPOINTER_TO_INT(g_object_get_data(w, "npp-sync-v")) != 0);
+        menu_sync_state(am, "sync-scroll-h",
+            GPOINTER_TO_INT(g_object_get_data(w, "npp-sync-h")) != 0);
+    }
+
+    sptr_t eol = -1;
+    gboolean ro = FALSE, indent_g = FALSE, wrapsym = FALSE,
+             marks_hidden = FALSE, be_armed = FALSE, rtl = FALSE;
+    if (sci) {
+        ScintillaObject *so = SCINTILLA(sci);
+        eol      = scintilla_send_message(so, SCI_GETEOLMODE, 0, 0);
+        ro       = scintilla_send_message(so, SCI_GETREADONLY, 0, 0) != 0;
+        indent_g = scintilla_send_message(so, SCI_GETINDENTATIONGUIDES, 0, 0) != 0;
+        wrapsym  = scintilla_send_message(so, SCI_GETWRAPVISUALFLAGS, 0, 0) != 0;
+        marks_hidden =
+            scintilla_send_message(so, SCI_GETMARGINWIDTHN, 1, 0) == 0;
+        be_armed = g_object_get_data(G_OBJECT(sci), "npp-be-armed") != NULL;
+        /* GAP-153 — read the app-side per-widget flag (kept as the
+         * source of truth; patch 0016 also makes GETBIDIRECTIONAL
+         * real on this backend). */
+        rtl      = editor_text_direction_rtl(sci);
+    }
+    (void)indent_g;
+    menu_sync_state(am, "show-indent-guide", g_prefs.show_indent_guides);
+    menu_sync_state(am, "show-wrap-symbol",  wrapsym);
+    menu_sync_state(am, "hide-line-marks",   marks_hidden);
+    menu_sync_state(am, "toggle-readonly",   ro);
+    menu_sync_state(am, "begin-end-select",        be_armed);
+    menu_sync_state(am, "begin-end-select-column", be_armed);
+    menu_sync_state(am, "text-dir-rtl",  have && rtl);
+    menu_sync_state(am, "text-dir-ltr",  have && !rtl);
+    menu_sync_state(am, "eol-crlf", eol == SC_EOL_CRLF);
+    menu_sync_state(am, "eol-lf",   eol == SC_EOL_LF);
+    menu_sync_state(am, "eol-cr",   eol == SC_EOL_CR);
+    menu_sync_state(am, "toggle-monitoring",
+                    d && d->filepath && d->monitoring);
+    menu_sync_state(am, "tab-pin-toggle", sci && editor_tab_pinned(sci));
+
+    /* ── enable/disable rules (macOS validateUserInterfaceItem) ── */
+    menu_sync_enabled(am, "macro-start",   have && !rec);
+    menu_sync_enabled(am, "macro-stop",    have && rec);
+    menu_sync_enabled(am, "macro-play",    have && !rec && macro_has_macro());
+    menu_sync_enabled(am, "macro-save-as", have && !rec && macro_has_macro());
+    menu_sync_enabled(am, "macro-play-n",  have && !rec);
+    menu_sync_enabled(am, "macro-batch",   !rec);
+    menu_sync_enabled(am, "sync-scroll-v", split);
+    menu_sync_enabled(am, "sync-scroll-h", split);
+    menu_sync_enabled(am, "split-focus-other", split);
+    menu_sync_enabled(am, "focus-other-view",  split);
+    menu_sync_enabled(am, "split-close",       split);
+    /* EOL radio: macOS also dims the active mode, but a GTK popover
+     * renders NO checkmark on an insensitive item — the check is the
+     * more useful signal, so the active mode stays enabled (converting
+     * to itself is a harmless no-op). */
+    menu_sync_enabled(am, "eol-crlf", have);
+    menu_sync_enabled(am, "eol-lf",   have);
+    menu_sync_enabled(am, "eol-cr",   have);
+    /* Monitoring needs a real file on disk. */
+    menu_sync_enabled(am, "toggle-monitoring", d && d->filepath != NULL);
+
+    /* Toolbar record/stop/play buttons mirror the same truth. The
+     * toolbar's own handlers already called this pair; menu-initiated
+     * Start/Stop Recording reached only the menu half, leaving the
+     * toolbar buttons stale (user report 2026-08-13). */
+    toolbar_update_macro_buttons();
+}
+
+/* Idle trampoline — editor.c defers the tab-switch sync here because
+ * the notebook still reports the OLD page during switch-page emission. */
+gboolean main_menu_state_sync_idle(gpointer u)
+{
+    (void)u;
+    main_menu_state_sync();
+    return G_SOURCE_REMOVE;
+}
+
+/* After-activate trampoline: re-derive all states once the toggle's own
+ * handler has flipped the underlying truth. */
+static void menu_state_after_activate(GSimpleAction *a, GVariant *p,
+                                      gpointer u)
+{
+    (void)a; (void)p; (void)u;
+    main_menu_state_sync();
+}
+
+static void menu_state_hook_actions(GActionMap *am)
+{
+    static const char *names[] = {
+        "word-wrap","show-ws","show-eol","show-all-chars",
+        "show-indent-guide","show-line-numbers","show-wrap-symbol",
+        "always-on-top","post-it","distraction-free","hide-line-marks",
+        "sync-scroll-v","sync-scroll-h","begin-end-select",
+        "begin-end-select-column","eol-crlf","eol-lf","eol-cr",
+        "toggle-readonly","toggle-monitoring","toggle-tab-bar-wrap",
+        "tab-pin-toggle","text-dir-ltr","text-dir-rtl","spell-toggle",
+        "macro-start","macro-stop","macro-play","macro-save-as",
+        "split-toggle","split-clone","split-close",
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(names); i++) {
+        GAction *a = g_action_map_lookup_action(am, names[i]);
+        if (a) g_signal_connect_after(a, "activate",
+                   G_CALLBACK(menu_state_after_activate), NULL);
+    }
+}
+
 static void action_modify_shortcut_run(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
     GApplication *app = g_application_get_default();
@@ -2759,13 +3466,13 @@ static void action_begin_end_select_column(GSimpleAction *a, GVariant *p, gpoint
 
 /* Q-align Search → Select and Find Next/Previous: take selection as new
  * needle, then advance. */
+static void volatile_find(int direction);
+/* GAP-163d — Select-and-Find is the SAME macOS gesture as the volatile
+ * pair (selection/word, match-case, wrap, centered) and must not
+ * clobber the shared find-dialog state like the old
+ * findreplace_set_options round-trip did. */
 static void select_and_find(int direction) {
-    gchar *sel = current_selection_or_word();
-    if (!sel) return;
-    findreplace_set_options(sel, "", FALSE, FALSE, TRUE, 0, FALSE, FALSE);
-    g_free(sel);
-    if (direction > 0) findreplace_find_next();
-    else               findreplace_find_prev();
+    volatile_find(direction);
 }
 static void action_select_find_next(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u; select_and_find(+1);
@@ -3013,6 +3720,34 @@ static char *cli_target_binary(char **why_out)
     return exe;
 }
 
+/* GAP-189 (macOS 4c893a8, TUI T4.3) — the npp terminal editor shipped
+ * beside the GUI binary (deb/rpm/Arch install both into the same bindir),
+ * or NULL when this build carries none (a GUI-only build tree — degrade
+ * gracefully, macOS parity). Unlike nextpad++, npp is installed as a
+ * DIRECT symlink: a real terminal binary must own the tty, and a symlink
+ * stays current across app updates. */
+static char *npp_helper_path(void)
+{
+    char *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (!exe) return NULL;
+    char *dir = g_path_get_dirname(exe);
+    g_free(exe);
+    /* Package layout first (bindir sibling), then the build-tree layout
+     * (<builddir>/tui/npp — NPP_BUILD_TUI on, e.g. a release-shaped
+     * build-release, macOS T4.3's NPP_EMBED_TUI-in-cache analogue). */
+    static const char *const rel[] = { "npp", "tui/npp" };
+    for (gsize i = 0; i < G_N_ELEMENTS(rel); i++) {
+        char *cand = g_build_filename(dir, rel[i], NULL);
+        if (g_file_test(cand, G_FILE_TEST_IS_EXECUTABLE)) {
+            g_free(dir);
+            return cand;
+        }
+        g_free(cand);
+    }
+    g_free(dir);
+    return NULL;
+}
+
 static void action_install_cli(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
     GError *err = NULL;
@@ -3039,8 +3774,8 @@ static void action_install_cli(GSimpleAction *a, GVariant *p, gpointer u) {
     char *script = g_strdup_printf(
         "#!/bin/sh\n"
         "# nextpad++ — CLI wrapper for Nextpad++ (Linux).\n"
-        "# Auto-generated; re-run Help > Install nextpad++ Command Line\n"
-        "# Tool if the application is moved.\n"
+        "# Auto-generated; re-run Help > Install Command Line Tools…\n"
+        "# if the application is moved.\n"
         "APP=%s\n"
         "# Files go to the running instance; option flags only take effect\n"
         "# at startup, so a command carrying flags gets its own instance.\n"
@@ -3057,8 +3792,27 @@ static void action_install_cli(GSimpleAction *a, GVariant *p, gpointer u) {
      * exists, used to be reported as installed. */
     gboolean same       = (existing && g_strcmp0(existing, script) == 0);
     gboolean executable = g_file_test(target, G_FILE_TEST_IS_EXECUTABLE);
-    gboolean already    = same && executable;
     g_free(existing);
+
+    /* GAP-189 — v1.1.1 installs BOTH commands in one action: the
+     * nextpad++ GUI wrapper and, when this build ships it, the npp
+     * terminal editor. An npp already reachable on PATH (the packaged
+     * layout: /usr/bin/npp beside the GUI) needs nothing; otherwise a
+     * helper beside the GUI binary gets a direct symlink here. A
+     * GUI-only build installs just nextpad++ — every dialog names what
+     * was actually installed. PATH exposure stays opt-in: only this
+     * menu item ever writes there. */
+    char *npp_on_path = g_find_program_in_path("npp");
+    char *npp_helper  = npp_on_path ? NULL : npp_helper_path();
+    gboolean with_npp = (npp_on_path != NULL) || (npp_helper != NULL);
+    char *npp_link    = g_build_filename(bindir, "npp", NULL);
+    gboolean npp_current = TRUE;   /* nothing to do unless a helper needs linking */
+    if (npp_helper) {
+        char *dest = g_file_read_link(npp_link, NULL);
+        npp_current = (dest && g_strcmp0(dest, npp_helper) == 0);
+        g_free(dest);
+    }
+    gboolean already = same && executable && npp_current;
 
     gboolean on_path = FALSE;
     const char *pe = g_getenv("PATH");
@@ -3080,25 +3834,54 @@ static void action_install_cli(GSimpleAction *a, GVariant *p, gpointer u) {
            : "\n\nNote: ~/.local/bin is not on your PATH — add it to run "
              "'nextpad++' from any terminal.");
 
-    char detail[1024];
+    /* Usage blurb mentions npp only when this install actually covers it
+     * (macOS _cliUsageText). */
+    const char *usage = with_npp
+        ? "Usage:  nextpad++ file.txt      (opens in the app)\n"
+          "        npp file.txt            (terminal editor — works over SSH too)"
+        : "Usage:  nextpad++ file.txt\n        nextpad++ -n42 main.cpp";
+    const char *names = with_npp ? "'nextpad++' and 'npp' commands"
+                                 : "'nextpad++' command";
+
+    char npp_note[512] = "";
+    if (npp_helper && !npp_current) {
+        /* Create/replace bindir/npp → helper. Remove first so this works
+         * as an upgrade over a stale link or a plain file. */
+        g_unlink(npp_link);
+        if (symlink(npp_helper, npp_link) == 0)
+            g_snprintf(npp_note, sizeof npp_note,
+                       "\n\nnpp installed at:\n%s → %s", npp_link, npp_helper);
+        else
+            g_snprintf(npp_note, sizeof npp_note,
+                       "\n\nnpp could NOT be linked at %s: %s",
+                       npp_link, g_strerror(errno));
+    } else if (npp_on_path) {
+        g_snprintf(npp_note, sizeof npp_note,
+                   "\n\nnpp is already available at:\n%s", npp_on_path);
+    }
+
+    char detail[1400];
     if (already) {
         snprintf(detail, sizeof detail,
-            "nextpad++ is already installed at:\n%s\n\nIt points at %s.\n\n"
-            "Usage:  nextpad++ file.txt%s", target, why ? why : "", path_note);
+            "The %s are already installed.\n\nnextpad++ at:\n%s\n\n"
+            "It points at %s.%s\n\n%s%s",
+            names, target, why ? why : "", npp_note, usage, path_note);
         npp_info_dialog("Already Installed", detail);
     } else if (g_file_set_contents(target, script, -1, &err)) {
         chmod(target, 0755);
         snprintf(detail, sizeof detail,
-            "Installed the 'nextpad++' command at:\n%s\n\nIt points at %s.\n\n"
-            "Usage:  nextpad++ file.txt\n        nextpad++ -n42 main.cpp%s",
-            target, why ? why : "", path_note);
-        npp_info_dialog("Command Line Tool Installed", detail);
+            "Installed the %s.\n\nnextpad++ at:\n%s\n\nIt points at "
+            "%s.%s\n\n%s%s",
+            names, target, why ? why : "", npp_note, usage, path_note);
+        npp_info_dialog(with_npp ? "Command Line Tools Installed"
+                                 : "Command Line Tool Installed", detail);
     } else {
         npp_info_dialog("Installation Failed",
             err ? err->message : "Could not write the wrapper script.");
         if (err) g_error_free(err);
     }
     g_free(exe); g_free(why); g_free(bindir); g_free(target); g_free(script);
+    g_free(npp_on_path); g_free(npp_helper); g_free(npp_link);
 }
 
 
@@ -3875,32 +4658,74 @@ static void action_comment_line_remove(GSimpleAction *a, GVariant *p, gpointer u
 /* Block comment add/remove — use language-specific delimiters from langs.xml
  * via lexer.h; fall back to /* */
 /**/
+/* Per-language stream-comment delimiters — macOS _blockCommentDelimiters
+ * (EditorView.mm:3404) parity, found by the c2c85ec re-scan: this
+ * command previously hardcoded C-style markers for EVERY language, so
+ * commenting HTML/Lua/etc. inserted wrong delimiters. langs.xml first
+ * (37 languages carry commentStart/commentEnd; the user-editable copy
+ * may define non-ASCII delimiters — everything below stays in byte
+ * space); then macOS's hardcoded fallback; no delimiters → the command
+ * is a no-op, exactly like macOS (including for Normal Text). */
+static gboolean block_comment_delims(GtkWidget *sci,
+                                     const char **open, const char **close)
+{
+    const char *lang = g_object_get_data(G_OBJECT(sci), "npp-lang");
+    if (!lang || !*lang) return FALSE;
+    const char *cs = langsmgr_comment_start(lang);
+    const char *ce = langsmgr_comment_end(lang);
+    if (cs && *cs && ce && *ce) { *open = cs; *close = ce; return TRUE; }
+    static const struct { const char *lang, *open, *close; } fb[] = {
+        { "c", "/*", "*/" },          { "cpp", "/*", "*/" },
+        { "objc", "/*", "*/" },       { "javascript", "/*", "*/" },
+        { "javascript.js", "/*", "*/" }, { "typescript", "/*", "*/" },
+        { "swift", "/*", "*/" },      { "css", "/*", "*/" },
+        { "sql", "/*", "*/" },        { "lua", "--[[", "]]" },
+        { "html", "<!--", "-->" },    { "xml", "<!--", "-->" },
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(fb); i++)
+        if (strcmp(lang, fb[i].lang) == 0) {
+            *open = fb[i].open; *close = fb[i].close;
+            return TRUE;
+        }
+    return FALSE;
+}
+
 static void block_comment_apply(int op_add) {
     GtkWidget *sci = current_sci(); if (!sci) return;
+    const char *open, *close;
+    if (!block_comment_delims(sci, &open, &close)) return;
     ScintillaObject *s = SCINTILLA(sci);
     sptr_t a = scintilla_send_message(s, SCI_GETSELECTIONSTART, 0, 0);
     sptr_t b = scintilla_send_message(s, SCI_GETSELECTIONEND,   0, 0);
     if (a == b) return;
-    const char *open  = "/* ";
-    const char *close = " */";
-    scintilla_send_message(s, SCI_BEGINUNDOACTION, 0, 0);
+    sptr_t olen = (sptr_t)strlen(open), clen = (sptr_t)strlen(close);
     if (op_add > 0) {
+        scintilla_send_message(s, SCI_BEGINUNDOACTION, 0, 0);
         scintilla_send_message(s, SCI_INSERTTEXT, b, (sptr_t)close);
         scintilla_send_message(s, SCI_INSERTTEXT, a, (sptr_t)open);
+        scintilla_send_message(s, SCI_ENDUNDOACTION, 0, 0);
     } else {
-        /* Remove if selection starts/ends with the markers. */
-        sptr_t olen = strlen(open), clen = strlen(close);
-        char head[16] = {0}, tail[16] = {0};
-        for (sptr_t i = 0; i < olen && a + i < b; i++)
+        /* Remove if the selection starts/ends with the markers. The
+         * length guard also fixes an overlap bug found in the re-scan:
+         * a selection shorter than open+close (e.g. exactly "/* *" "/")
+         * could match both probes and the second DELETERANGE then ate a
+         * byte of text BEYOND the original selection. */
+        if (b - a < olen + clen) return;
+        char head[32] = {0}, tail[32] = {0};
+        if (olen >= (sptr_t)sizeof(head) || clen >= (sptr_t)sizeof(tail))
+            return;
+        for (sptr_t i = 0; i < olen; i++)
             head[i] = (char)scintilla_send_message(s, SCI_GETCHARAT, a + i, 0);
-        for (sptr_t i = 0; i < clen && b - clen + i < b; i++)
+        for (sptr_t i = 0; i < clen; i++)
             tail[i] = (char)scintilla_send_message(s, SCI_GETCHARAT, b - clen + i, 0);
-        if (strncmp(head, open, olen) == 0 && strncmp(tail, close, clen) == 0) {
+        if (strncmp(head, open, (gsize)olen) == 0 &&
+            strncmp(tail, close, (gsize)clen) == 0) {
+            scintilla_send_message(s, SCI_BEGINUNDOACTION, 0, 0);
             scintilla_send_message(s, SCI_DELETERANGE, b - clen, clen);
             scintilla_send_message(s, SCI_DELETERANGE, a, olen);
+            scintilla_send_message(s, SCI_ENDUNDOACTION, 0, 0);
         }
     }
-    scintilla_send_message(s, SCI_ENDUNDOACTION, 0, 0);
 }
 static void action_block_comment_add(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u; block_comment_apply(+1);
@@ -4321,13 +5146,9 @@ static void action_multisel_add_each(GSimpleAction *a, GVariant *p, gpointer u) 
 
 static void action_hide_lines(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
-    GtkWidget *sci = current_sci(); if (!sci) return;
-    ScintillaObject *s = SCINTILLA(sci);
-    sptr_t ss = scintilla_send_message(s, SCI_GETSELECTIONSTART, 0, 0);
-    sptr_t se = scintilla_send_message(s, SCI_GETSELECTIONEND, 0, 0);
-    sptr_t l0 = scintilla_send_message(s, SCI_LINEFROMPOSITION, ss, 0);
-    sptr_t l1 = scintilla_send_message(s, SCI_LINEFROMPOSITION, se, 0);
-    if (l1 > l0) scintilla_send_message(s, SCI_HIDELINES, l0, l1);
+    /* GAP-155 — clamped range + boundary markers; unhide is a margin
+     * click on either marker (macOS hideLinesInSelection). */
+    editor_hide_lines_selection(current_sci());
 }
 static void action_show_lines(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
@@ -4335,14 +5156,20 @@ static void action_show_lines(GSimpleAction *a, GVariant *p, gpointer u) {
     ScintillaObject *s = SCINTILLA(sci);
     sptr_t total = scintilla_send_message(s, SCI_GETLINECOUNT, 0, 0);
     scintilla_send_message(s, SCI_SHOWLINES, 0, total);
+    /* GAP-155 — orphaned boundary markers must go with the unhide. */
+    scintilla_send_message(s, SCI_MARKERDELETEALL, SC_MARKNUM_HIDELINES_BEGIN, 0);
+    scintilla_send_message(s, SCI_MARKERDELETEALL, SC_MARKNUM_HIDELINES_END, 0);
 }
 static void action_text_dir_ltr(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
-    sci_send(SCI_SETBIDIRECTIONAL, SC_BIDIRECTIONAL_DISABLED, 0);
+    editor_set_text_direction(current_sci(), FALSE);
 }
 static void action_text_dir_rtl(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
-    sci_send(SCI_SETBIDIRECTIONAL, SC_BIDIRECTIONAL_L2R, 0);
+    /* GAP-153 — was sending SC_BIDIRECTIONAL_L2R (1) instead of R2L
+     * (2); the full routine (key mirrors + wrap force) lives in
+     * editor.c now. */
+    editor_set_text_direction(current_sci(), TRUE);
 }
 static void action_toggle_monitoring(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
@@ -4533,11 +5360,13 @@ static void action_find_all_all_docs(GSimpleAction *a, GVariant *p, gpointer u) 
     gtk_widget_destroy(dlg);
 }
 
-/* "Replace in Selection": only replace within the current selection range. */
+/* "Replace in Selection": the 5-tab Replace tab with "In selection"
+ * pre-checked (GAP-141 — was opening the legacy dialog, which cannot
+ * scope to the selection). */
 static void action_replace_in_selection(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
-    /* For v1, just open the regular Replace dialog with a hint dialog first. */
-    findreplace_show(GTK_WIDGET(g_window), NULL, TRUE);
+    find_window_show_replace_in_selection(
+        g_window ? GTK_WINDOW(g_window) : NULL);
 }
 
 /* ──────────────────────────────────────────────────────────────────────
@@ -4822,9 +5651,28 @@ static void action_page_setup(GSimpleAction *a, GVariant *p, gpointer u) {
 static void action_move_to_trash(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
     NppDoc *d = editor_current_doc(); if (!d || !d->filepath) return;
+    /* GAP-183 (macOS parity) — the message reuses the Windows
+     * DoDeleteOrNot alert via the GAP-182 alias ("will be moved to your
+     * Recycle Bin…" in the user's language); English keeps this wording.
+     * Buttons go through the engine too — GTK's stock pair follows the
+     * SYSTEM locale, not the app's chosen language. */
+    char *tr_base = g_path_get_basename(d->filepath);
+    gchar *tr_msg = g_strdup_printf(
+        i18n_translate("Move '%s' to Trash?"), tr_base);
     GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(g_window),
-        GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_OK_CANCEL,
-        "Move '%s' to Trash?", g_path_get_basename(d->filepath));
+        GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+        "%s", tr_msg);
+    gtk_dialog_add_button(GTK_DIALOG(dlg),
+                          i18n_misc("common-cancel",
+                                    i18n_translate("Cancel")),
+                          GTK_RESPONSE_CANCEL);
+    gtk_dialog_add_button(GTK_DIALOG(dlg),
+                          i18n_misc("common-ok", "OK"), GTK_RESPONSE_OK);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
+    if (g_getenv("NPP_I18N_DEBUG"))
+        g_message("[i18n] trash msg=[%.70s]", tr_msg);
+    g_free(tr_msg);
+    g_free(tr_base);
     int resp = gtk_dialog_run(GTK_DIALOG(dlg));
     gtk_widget_destroy(dlg);
     if (resp != GTK_RESPONSE_OK) return;
@@ -5248,30 +6096,57 @@ static void action_search_result_prev(GSimpleAction *a, GVariant *p, gpointer u)
 /* Q-fix Search → Find (Volatile) Next/Previous.
  * Macros equivalent: take the word at caret as the needle without opening
  * the Find dialog, then move to the next/previous match. */
+/* GAP-163d — macOS selectAndFindNext/Previous (EditorView.mm:6548):
+ * search the SELECTION (falling back to the word at the caret, which
+ * gets selected first), match-case, wrap around, and reveal the hit
+ * CENTERED. The shared find-dialog state is never touched. */
 static void volatile_find(int direction) {
     GtkWidget *sci = current_sci(); if (!sci) return;
     ScintillaObject *s = SCINTILLA(sci);
-    sptr_t pos = scintilla_send_message(s, SCI_GETCURRENTPOS, 0, 0);
-    sptr_t ws  = scintilla_send_message(s, SCI_WORDSTARTPOSITION, (uptr_t)pos, TRUE);
-    sptr_t we  = scintilla_send_message(s, SCI_WORDENDPOSITION,   (uptr_t)pos, TRUE);
-    if (ws == we) return;
-    sptr_t n = we - ws;
+    sptr_t ss = scintilla_send_message(s, SCI_GETSELECTIONSTART, 0, 0);
+    sptr_t se = scintilla_send_message(s, SCI_GETSELECTIONEND,   0, 0);
+    if (ss == se) {
+        sptr_t pos = scintilla_send_message(s, SCI_GETCURRENTPOS, 0, 0);
+        ss = scintilla_send_message(s, SCI_WORDSTARTPOSITION, (uptr_t)pos, TRUE);
+        se = scintilla_send_message(s, SCI_WORDENDPOSITION,   (uptr_t)pos, TRUE);
+        if (ss == se) return;
+        scintilla_send_message(s, SCI_SETSEL, (uptr_t)ss, se);
+    }
+    sptr_t n = se - ss;
     char *word = g_malloc(n + 1);
-    struct Sci_TextRangeFull tr = {{ws, we}, word};
+    struct Sci_TextRangeFull tr = {{ss, se}, word};
     scintilla_send_message(s, SCI_GETTEXTRANGEFULL, 0, (sptr_t)&tr);
     sptr_t doc_len = scintilla_send_message(s, SCI_GETLENGTH, 0, 0);
     scintilla_send_message(s, SCI_SETSEARCHFLAGS, SCFIND_MATCHCASE, 0);
+    sptr_t hit = -1;
     if (direction > 0) {
-        scintilla_send_message(s, SCI_SETTARGETRANGE, we, doc_len);
+        scintilla_send_message(s, SCI_SETTARGETRANGE, se, doc_len);
+        hit = scintilla_send_message(s, SCI_SEARCHINTARGET, (uptr_t)n, (sptr_t)word);
+        if (hit < 0) {   /* wrap */
+            scintilla_send_message(s, SCI_SETTARGETRANGE, 0, se);
+            hit = scintilla_send_message(s, SCI_SEARCHINTARGET, (uptr_t)n, (sptr_t)word);
+        }
     } else {
-        scintilla_send_message(s, SCI_SETTARGETRANGE, ws, 0);
+        scintilla_send_message(s, SCI_SETTARGETRANGE, ss, 0);
+        hit = scintilla_send_message(s, SCI_SEARCHINTARGET, (uptr_t)n, (sptr_t)word);
+        if (hit < 0) {   /* wrap */
+            scintilla_send_message(s, SCI_SETTARGETRANGE, doc_len, ss);
+            hit = scintilla_send_message(s, SCI_SEARCHINTARGET, (uptr_t)n, (sptr_t)word);
+        }
     }
-    sptr_t hit = scintilla_send_message(s, SCI_SEARCHINTARGET,
-                                        (uptr_t)n, (sptr_t)word);
     if (hit >= 0) {
         sptr_t end = scintilla_send_message(s, SCI_GETTARGETEND, 0, 0);
         scintilla_send_message(s, SCI_SETSEL, (uptr_t)hit, end);
+        /* Centered reveal. */
+        sptr_t line = scintilla_send_message(s, SCI_LINEFROMPOSITION, (uptr_t)hit, 0);
+        sptr_t vis  = scintilla_send_message(s, SCI_VISIBLEFROMDOCLINE, (uptr_t)line, 0);
+        sptr_t page = scintilla_send_message(s, SCI_LINESONSCREEN, 0, 0);
+        sptr_t first = vis - page / 2;
+        if (first < 0) first = 0;
+        scintilla_send_message(s, SCI_SETFIRSTVISIBLELINE, (uptr_t)first, 0);
         scintilla_send_message(s, SCI_SCROLLCARET, 0, 0);
+    } else {
+        npp_beep();
     }
     g_free(word);
 }
@@ -5283,58 +6158,181 @@ static void action_find_volatile_prev(GSimpleAction *a, GVariant *p, gpointer u)
 }
 
 /* ──────────────────────────────────────────────────────────────────────
- * G22 Incremental search bar (Ctrl+I)
- *
- * Simple bar at the bottom of the window over the active editor: search
- * entry + Next / Prev / Highlight-All toggles. Esc dismisses.
+ * G22 Incremental search bar (Ctrl+I) — GAP-142: full macOS
+ * IncrementalSearchBar.mm parity. Find: label + entry + ◀/▶ + Match
+ * Case + red "Not found" status + ✕. Typing highlights EVERY match
+ * (indicator 28, green ROUNDBOX — EditorView highlightAllMatches) and
+ * selects the next one; Enter/Shift+Enter and the arrows step; Esc/✕
+ * clears the highlights and dismisses.
  * ────────────────────────────────────────────────────────────────────── */
+
+#define ISEARCH_INDICATOR 28   /* macOS kIndicatorIncSearch */
 
 static GtkWidget *g_isearch_revealer = NULL;
 static GtkWidget *g_isearch_entry    = NULL;
+static GtkWidget *g_isearch_case     = NULL;
+static GtkWidget *g_isearch_status   = NULL;
 
-static void isearch_do_find(int direction) {
-    if (!g_isearch_entry) return;
+static void isearch_clear_highlights(void) {
     GtkWidget *sci = current_sci(); if (!sci) return;
-    const char *needle = gtk_entry_get_text(GTK_ENTRY(g_isearch_entry));
-    if (!needle || !*needle) return;
     ScintillaObject *s = SCINTILLA(sci);
-    sptr_t pos = scintilla_send_message(s, SCI_GETCURRENTPOS, 0, 0);
+    scintilla_send_message(s, SCI_SETINDICATORCURRENT, ISEARCH_INDICATOR, 0);
+    scintilla_send_message(s, SCI_INDICATORCLEARRANGE, 0,
+        scintilla_send_message(s, SCI_GETLENGTH, 0, 0));
+}
+
+/* EditorView.mm highlightAllMatches: green semi-transparent round box
+ * on every occurrence (colour value passed to Scintilla verbatim). */
+static void isearch_highlight_all(const char *needle, gboolean mc) {
+    GtkWidget *sci = current_sci(); if (!sci) return;
+    ScintillaObject *s = SCINTILLA(sci);
     sptr_t doc_len = scintilla_send_message(s, SCI_GETLENGTH, 0, 0);
-    if (direction > 0)
-        scintilla_send_message(s, SCI_SETTARGETRANGE, pos, doc_len);
-    else
-        scintilla_send_message(s, SCI_SETTARGETRANGE, pos - 1, 0);
-    scintilla_send_message(s, SCI_SETSEARCHFLAGS, 0, 0);
-    sptr_t hit = scintilla_send_message(s, SCI_SEARCHINTARGET,
-                                        (uptr_t)strlen(needle), (sptr_t)needle);
-    if (hit < 0) {
-        /* Wrap. */
-        scintilla_send_message(s, SCI_SETTARGETRANGE,
-            direction > 0 ? 0 : doc_len,
-            direction > 0 ? pos : 0);
-        hit = scintilla_send_message(s, SCI_SEARCHINTARGET,
-                                     (uptr_t)strlen(needle), (sptr_t)needle);
-    }
-    if (hit >= 0) {
+    scintilla_send_message(s, SCI_SETINDICATORCURRENT, ISEARCH_INDICATOR, 0);
+    scintilla_send_message(s, SCI_INDICATORCLEARRANGE, 0, doc_len);
+    if (!needle || !*needle) return;
+
+    scintilla_send_message(s, SCI_INDICSETSTYLE, ISEARCH_INDICATOR,
+                           INDIC_ROUNDBOX);
+    scintilla_send_message(s, SCI_INDICSETFORE,  ISEARCH_INDICATOR, 0x00AA44);
+    scintilla_send_message(s, SCI_INDICSETALPHA, ISEARCH_INDICATOR, 80);
+    scintilla_send_message(s, SCI_SETSEARCHFLAGS,
+                           mc ? SCFIND_MATCHCASE : 0, 0);
+    sptr_t pos = 0;
+    size_t n = strlen(needle);
+    while (pos < doc_len) {
+        scintilla_send_message(s, SCI_SETTARGETRANGE, (uptr_t)pos, doc_len);
+        sptr_t found = scintilla_send_message(s, SCI_SEARCHINTARGET,
+                                              (uptr_t)n, (sptr_t)needle);
+        if (found < 0) break;
         sptr_t end = scintilla_send_message(s, SCI_GETTARGETEND, 0, 0);
-        scintilla_send_message(s, SCI_SETSEL, hit, end);
+        scintilla_send_message(s, SCI_INDICATORFILLRANGE, (uptr_t)found,
+                               end - found);
+        pos = (end > found) ? end : found + 1;
     }
 }
+
+/* Cocoa ScintillaView findAndHighlightText: anchor a forward search at
+ * the selection END (incremental typing keeps matching in place), wrap
+ * from the top, restore the old selection on a miss. One deliberate
+ * divergence: the Cocoa original wraps a BACKWARD search with
+ * SCI_SEARCHNEXT from the doc end (an upstream bug — backward wrap
+ * never matches there); we use SCI_SEARCHPREV so it works. */
+static gboolean isearch_find(const char *needle, gboolean mc, int direction) {
+    GtkWidget *sci = current_sci(); if (!sci) return FALSE;
+    ScintillaObject *s = SCINTILLA(sci);
+    guint flags = mc ? SCFIND_MATCHCASE : 0;
+    sptr_t sel_a = scintilla_send_message(s, SCI_GETSELECTIONSTART, 0, 0);
+    sptr_t sel_b = scintilla_send_message(s, SCI_GETSELECTIONEND,   0, 0);
+    sptr_t hit;
+    if (direction > 0) {
+        scintilla_send_message(s, SCI_SETSELECTIONSTART, (uptr_t)sel_b, 0);
+        scintilla_send_message(s, SCI_SEARCHANCHOR, 0, 0);
+        hit = scintilla_send_message(s, SCI_SEARCHNEXT, flags,
+                                     (sptr_t)needle);
+        if (hit < 0) {
+            scintilla_send_message(s, SCI_SETSELECTIONSTART, 0, 0);
+            scintilla_send_message(s, SCI_SEARCHANCHOR, 0, 0);
+            hit = scintilla_send_message(s, SCI_SEARCHNEXT, flags,
+                                         (sptr_t)needle);
+        }
+    } else {
+        scintilla_send_message(s, SCI_SEARCHANCHOR, 0, 0);
+        hit = scintilla_send_message(s, SCI_SEARCHPREV, flags,
+                                     (sptr_t)needle);
+        if (hit < 0) {
+            scintilla_send_message(s, SCI_SETSELECTIONSTART,
+                (uptr_t)scintilla_send_message(s, SCI_GETLENGTH, 0, 0), 0);
+            scintilla_send_message(s, SCI_SEARCHANCHOR, 0, 0);
+            hit = scintilla_send_message(s, SCI_SEARCHPREV, flags,
+                                         (sptr_t)needle);
+        }
+    }
+    if (hit >= 0) {
+        scintilla_send_message(s, SCI_SCROLLCARET, 0, 0);
+        return TRUE;
+    }
+    scintilla_send_message(s, SCI_SETSELECTIONSTART, (uptr_t)sel_a, 0);
+    scintilla_send_message(s, SCI_SETSELECTIONEND,   (uptr_t)sel_b, 0);
+    return FALSE;
+}
+
+static void isearch_set_status(gboolean found) {
+    if (!g_isearch_status) return;
+    if (found)
+        gtk_label_set_text(GTK_LABEL(g_isearch_status), "");
+    else  /* macOS red (0.9, 0, 0) */
+        gtk_label_set_markup(GTK_LABEL(g_isearch_status),
+            "<span foreground=\"#E60000\">Not found</span>");
+}
+
+/* MWC incrementalSearchBar:findText:matchCase:forward: — highlight all,
+ * step to the next/prev one, post "Not found" in red on a miss. */
+static void isearch_run(int direction) {
+    if (!g_isearch_entry) return;
+    /* GtkSearchEntry is NOT a GtkEntry in GTK4 — go through GtkEditable
+     * (the old GTK_ENTRY cast made the stub bar a silent no-op). */
+    const char *needle =
+        gtk_editable_get_text(GTK_EDITABLE(g_isearch_entry));
+    gboolean mc = gtk_toggle_button_get_active(
+        GTK_TOGGLE_BUTTON(g_isearch_case));
+    if (!needle || !*needle) {
+        isearch_clear_highlights();
+        isearch_set_status(TRUE);
+        return;
+    }
+    isearch_highlight_all(needle, mc);
+    isearch_set_status(isearch_find(needle, mc, direction));
+}
+
+static void isearch_close(void) {
+    isearch_clear_highlights();
+    isearch_set_status(TRUE);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(g_isearch_revealer), FALSE);
+    GtkWidget *sci = current_sci(); if (sci) gtk_widget_grab_focus(sci);
+}
+
 static void on_isearch_changed(GtkEntry *e, gpointer u) {
     (void)e; (void)u;
-    isearch_do_find(+1);
+    isearch_run(+1);
+}
+static void on_isearch_case_toggled(GtkToggleButton *b, gpointer u) {
+    (void)b; (void)u;
+    isearch_run(+1);   /* macOS optionChanged: re-runs the live search */
+}
+static void on_isearch_next(GtkButton *b, gpointer u) {
+    (void)b; (void)u;
+    isearch_run(+1);
+}
+static void on_isearch_prev(GtkButton *b, gpointer u) {
+    (void)b; (void)u;
+    isearch_run(-1);
+}
+static void on_isearch_close_clicked(GtkButton *b, gpointer u) {
+    (void)b; (void)u;
+    isearch_close();
 }
 static gboolean on_isearch_keypress(GtkEventControllerKey *ctl, guint keyval,
                                     guint keycode, GdkModifierType state,
                                     gpointer u) {
     (void)ctl; (void)keycode; (void)u;
     if (keyval == GDK_KEY_Escape) {
-        gtk_revealer_set_reveal_child(GTK_REVEALER(g_isearch_revealer), FALSE);
-        GtkWidget *sci = current_sci(); if (sci) gtk_widget_grab_focus(sci);
+        isearch_close();
         return TRUE;
     }
     if (keyval == GDK_KEY_Return) {
-        isearch_do_find((state & GDK_SHIFT_MASK) ? -1 : +1);
+        isearch_run((state & GDK_SHIFT_MASK) ? -1 : +1);
+        return TRUE;
+    }
+    return FALSE;
+}
+/* Esc anywhere inside the bar (Match Case, arrows…) closes it — macOS
+ * cancelOperation: reaches the bar from any first responder in it. */
+static gboolean on_isearch_bar_escape(GtkEventControllerKey *ctl,
+                                      guint keyval, guint keycode,
+                                      GdkModifierType state, gpointer u) {
+    (void)ctl; (void)keycode; (void)state; (void)u;
+    if (keyval == GDK_KEY_Escape) {
+        isearch_close();
         return TRUE;
     }
     return FALSE;
@@ -5344,6 +6342,9 @@ static void action_incremental_search(GSimpleAction *a, GVariant *p, gpointer u)
     if (!g_isearch_revealer) return;
     gtk_revealer_set_reveal_child(GTK_REVEALER(g_isearch_revealer), TRUE);
     gtk_widget_grab_focus(g_isearch_entry);
+    /* macOS: an NSTextField selects its text on becoming first
+     * responder — retyping replaces the previous needle. */
+    gtk_editable_select_region(GTK_EDITABLE(g_isearch_entry), 0, -1);
 }
 static void action_semantic_search(GSimpleAction *a, GVariant *p, gpointer u) {
     (void)a;(void)p;(void)u;
@@ -5609,66 +6610,10 @@ static gboolean cmd_on_entry_keypress(GtkEventControllerKey *ctl, guint keyval,
  * like wrap / autocomplete / smart-highlight can short-circuit.
  * ────────────────────────────────────────────────────────────────────── */
 
-#define NPP_LARGE_FILE_HARD_MB   2048    /* 2 GB threshold for hard warning */
-
-/* Returns TRUE if the file is safe to open as-is, FALSE if user cancelled. */
-static gboolean large_file_guard(const char *path) {
-    if (!path) return TRUE;
-    /* P3 — gate large-file restrictions on the pref. When disabled,
-     * always proceed without prompting. */
-    if (!g_prefs.large_file_enabled) return TRUE;
-    struct stat st;
-    if (stat(path, &st) != 0) return TRUE;
-    gint64 mb = st.st_size / (1024 * 1024);
-    if (mb < g_prefs.large_file_size_mb) return TRUE;
-
-    /* large_file_suppress: skip the dialog entirely; just proceed. */
-    if (g_prefs.large_file_suppress) return TRUE;
-
-    GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(g_window),
-        GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING,
-        mb >= NPP_LARGE_FILE_HARD_MB ? GTK_BUTTONS_OK_CANCEL : GTK_BUTTONS_YES_NO,
-        "Open %s?", g_path_get_basename(path));
-    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg),
-        "This file is %lld MB. Files this large may cause Nextpad++ to\n"
-        "use a lot of memory and disable some features (syntax highlighting,\n"
-        "wrap, autocomplete, smart highlight, brace match).\n\nProceed?",
-        (long long)mb);
-    int resp = gtk_dialog_run(GTK_DIALOG(dlg));
-    gtk_widget_destroy(dlg);
-    return (resp == GTK_RESPONSE_YES || resp == GTK_RESPONSE_OK);
-}
-
-/* Open with size guard; sets "npp-is-large" on the sci widget if applicable.
- * Per-feature allow flags from g_prefs (P3): autocomplete / smart-hilite /
- * brace-match / URL-click can be selectively enabled in large-file mode. */
-static gboolean editor_open_path_guarded(const char *path) {
-    if (!large_file_guard(path)) return FALSE;
-    gboolean ok = editor_open_path(path);
-    if (ok && g_prefs.large_file_enabled) {
-        struct stat st;
-        if (stat(path, &st) == 0 &&
-            st.st_size >= (off_t)g_prefs.large_file_size_mb * 1024L * 1024L) {
-            NppDoc *d = editor_current_doc();
-            if (d && d->sci) {
-                g_object_set_data(G_OBJECT(d->sci), "npp-is-large", GINT_TO_POINTER(1));
-                if (g_prefs.large_file_no_wrap)
-                    scintilla_send_message(SCINTILLA(d->sci), SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
-                /* Per-feature allow flags stashed on the widget so the
-                 * relevant code paths can check them without re-reading prefs. */
-                g_object_set_data(G_OBJECT(d->sci), "npp-lf-allow-ac",
-                    GINT_TO_POINTER(g_prefs.large_file_allow_autocomplete));
-                g_object_set_data(G_OBJECT(d->sci), "npp-lf-allow-sh",
-                    GINT_TO_POINTER(g_prefs.large_file_allow_smart_hilite));
-                g_object_set_data(G_OBJECT(d->sci), "npp-lf-allow-bm",
-                    GINT_TO_POINTER(g_prefs.large_file_allow_brace_match));
-                g_object_set_data(G_OBJECT(d->sci), "npp-lf-allow-url",
-                    GINT_TO_POINTER(g_prefs.large_file_allow_url_click));
-            }
-        }
-    }
-    return ok;
-}
+/* GAP-148 — the large-file guard dialog, marking, no-wrap, lexer and
+ * undo gating all moved into editor_open_path (the choke point every
+ * open path funnels through). main_large_file_allows below reads the
+ * per-widget flags it stamps. */
 
 /* Public helper for other modules to check large-file allow flags. */
 gboolean main_large_file_allows(GtkWidget *sci, const char *feature) {
@@ -5752,6 +6697,20 @@ static void install_tab_color_css(void) {
         "  padding: 2px 6px; margin: 0; }\n"
         ".npp-tabstrip flowboxchild.npp-strip-tab.active-tab {\n"
         "  background: #fdfdfd; }\n"
+        /* The close button must be de-themed here exactly as it is on the
+         * notebook `tab` node below — without this the theme's 24px
+         * button min-height drove the row and wrapped tabs rendered
+         * TALLER than docked ones (user report 2026-08-13). macOS lays
+         * wrap rows out with the same activeH/inactiveH as single-row
+         * (NppTabBar _layoutWrapTabs, rowStep = activeH + 1), so the two
+         * modes must be pixel-identical. */
+        ".npp-tabstrip flowboxchild.npp-strip-tab button {\n"
+        "  min-height: 0; min-width: 0; padding: 0; margin: 0; }\n"
+        ".npp-tabstrip flowboxchild.npp-strip-tab button,\n"
+        ".npp-tabstrip flowboxchild.npp-strip-tab button:hover,\n"
+        ".npp-tabstrip flowboxchild.npp-strip-tab button:active {\n"
+        "  background-color: transparent; background-image: none;\n"
+        "  box-shadow: none; border: none; }\n"
         ".npp-tabstrip flowboxchild.tab-color-1 { box-shadow: inset 0 3px 0 0 #FCE386; }\n"
         ".npp-tabstrip flowboxchild.tab-color-2 { box-shadow: inset 0 3px 0 0 #A9F08C; }\n"
         ".npp-tabstrip flowboxchild.tab-color-3 { box-shadow: inset 0 3px 0 0 #7AC9F5; }\n"
@@ -5840,7 +6799,18 @@ static void install_tab_color_css(void) {
         "notebook.npp-editor-tabs > header > tabs > tab:checked {"
         "  min-height: %dpx;"
         "  margin-top: 0;"
-        "}\n", tab_min, tab_min_on);
+        "}\n"
+        /* GAP-32 — the wrapped strip reuses the notebook's tab metrics so
+         * a tab is the same height docked or wrapped (macOS parity: wrap
+         * rows use the same activeH/inactiveH). The flowboxchild pads
+         * 2px top/bottom like the `tab` node, so the same min-height
+         * lands on the same painted height. */
+        ".npp-tabstrip flowboxchild.npp-strip-tab {"
+        "  min-height: %dpx;"
+        "}\n"
+        ".npp-tabstrip flowboxchild.npp-strip-tab.active-tab {"
+        "  min-height: %dpx;"
+        "}\n", tab_min, tab_min_on, tab_min, tab_min_on);
 
     /* macOS NppTabBar styling — light mode only; dark keeps the Yaru
      * theme tabs. Values mirror NppThemeManager: #f0f0f0 strip, white
@@ -6173,6 +7143,7 @@ static const GActionEntry kAppActions[] = {
     { "macro-batch",      action_macro_batch,      NULL, NULL, NULL },
     /* Tools / Settings */
     { "run",              action_run,              NULL, NULL, NULL },
+    { "run-saved",        action_run_saved,        "s",  NULL, NULL },
     { "preferences",      action_preferences,      NULL, NULL, NULL },
     { "shortcut-map",     action_shortcut_map,     NULL, NULL, NULL },
     { "style-editor",     action_style_editor,     NULL, NULL, NULL },
@@ -6183,12 +7154,12 @@ static const GActionEntry kAppActions[] = {
     { "open-plugins-folder",  action_open_plugins_folder, NULL, NULL, NULL },
     { "plugin-cmd",           action_plugin_cmd,          "i",  NULL, NULL },
     /* G11.3 View → Show Symbol / Zoom */
-    { "show-ws",            action_show_ws,            NULL, NULL, NULL },
-    { "show-eol",           action_show_eol,           NULL, NULL, NULL },
-    { "show-all-chars",     action_show_all_chars,     NULL, NULL, NULL },
-    { "show-indent-guide",  action_show_indent_guide,  NULL, NULL, NULL },
-    { "show-line-numbers",  action_show_line_numbers,  NULL, NULL, NULL },
-    { "show-wrap-symbol",   action_show_wrap_symbol,   NULL, NULL, NULL },
+    { "show-ws",            action_show_ws,            NULL, "false", NULL },
+    { "show-eol",           action_show_eol,           NULL, "false", NULL },
+    { "show-all-chars",     action_show_all_chars,     NULL, "false", NULL },
+    { "show-indent-guide",  action_show_indent_guide,  NULL, "false", NULL },
+    { "show-line-numbers",  action_show_line_numbers,  NULL, "false", NULL },
+    { "show-wrap-symbol",   action_show_wrap_symbol,   NULL, "false", NULL },
     { "zoom-in",            action_zoom_in,            NULL, NULL, NULL },
     { "zoom-out",           action_zoom_out,           NULL, NULL, NULL },
     { "zoom-reset",         action_zoom_reset,         NULL, NULL, NULL },
@@ -6229,8 +7200,8 @@ static const GActionEntry kAppActions[] = {
     { "ms-undo",       action_ms_undo,       NULL, NULL, NULL },
     { "ms-skip",       action_ms_skip,       NULL, NULL, NULL },
     /* G11.6 View toggles */
-    { "word-wrap",          action_word_wrap,          NULL, NULL, NULL },
-    { "always-on-top",      action_always_on_top,      NULL, NULL, NULL },
+    { "word-wrap",          action_word_wrap,          NULL, "false", NULL },
+    { "always-on-top",      action_always_on_top,      NULL, "false", NULL },
     { "fullscreen",         action_fullscreen,         NULL, NULL, NULL },
     /* G11.4 Tab nav */
     { "tab-next",           action_tab_next,           NULL, NULL, NULL },
@@ -6297,6 +7268,7 @@ static const GActionEntry kAppActions[] = {
     { "insert-dt-custom",    action_insert_datetime_custom, NULL, NULL, NULL },
     { "paste-html",          action_paste_html,          NULL, NULL, NULL },
     { "paste-rtf",           action_paste_rtf,           NULL, NULL, NULL },
+    { "paste-hyperlinks",    action_paste_hyperlinks,    NULL, NULL, NULL },  /* GAP-171 */
     { "copy-binary",         action_copy_binary,         NULL, NULL, NULL },
     { "paste-binary",        action_paste_binary,        NULL, NULL, NULL },
     { "find-chars-in-range", action_find_chars_in_range, NULL, NULL, NULL },
@@ -6320,19 +7292,22 @@ static const GActionEntry kAppActions[] = {
     { "get-php-help",        action_get_php_help,        NULL, NULL, NULL },
     { "wikipedia-search",    action_wikipedia_search,    NULL, NULL, NULL },
     { "open-in-new-instance",action_open_in_new_instance,NULL, NULL, NULL },
+    { "windows-list",        action_windows_list,        NULL, NULL, NULL },
+    { "new-window",          action_new_window,          NULL, NULL, NULL },
+    { "move-to-monitor",     action_move_to_monitor,     "i",  NULL, NULL },
     { "modify-shortcut-macro",action_modify_shortcut_macro,NULL,NULL, NULL },
     { "modify-shortcut-run", action_modify_shortcut_run, NULL, NULL, NULL },
-    { "begin-end-select",    action_begin_end_select,    NULL, NULL, NULL },
-    { "begin-end-select-column", action_begin_end_select_column, NULL, NULL, NULL },
+    { "begin-end-select",    action_begin_end_select,    NULL, "false", NULL },
+    { "begin-end-select-column", action_begin_end_select_column, NULL, "false", NULL },
     { "select-find-next",    action_select_find_next,    NULL, NULL, NULL },
     { "select-find-prev",    action_select_find_prev,    NULL, NULL, NULL },
     { "toggle-spell-check",  action_toggle_spell_check,  NULL, NULL, NULL },
     /* Q-fix View misc + File misc (8 items). */
-    { "distraction-free",    action_distraction_free,    NULL, NULL, NULL },
-    { "post-it",             action_post_it,             NULL, NULL, NULL },
-    { "hide-line-marks",     action_hide_line_marks,     NULL, NULL, NULL },
-    { "sync-scroll-v",       action_sync_scroll_v,       NULL, NULL, NULL },
-    { "sync-scroll-h",       action_sync_scroll_h,       NULL, NULL, NULL },
+    { "distraction-free",    action_distraction_free,    NULL, "false", NULL },
+    { "post-it",             action_post_it,             NULL, "false", NULL },
+    { "hide-line-marks",     action_hide_line_marks,     NULL, "false", NULL },
+    { "sync-scroll-v",       action_sync_scroll_v,       NULL, "false", NULL },
+    { "sync-scroll-h",       action_sync_scroll_h,       NULL, "false", NULL },
     { "focus-other-view",    action_focus_other_view,    NULL, NULL, NULL },
     { "print-now",           action_print_now,           NULL, NULL, NULL },
     { "open-containing-files",    action_open_containing_files,    NULL, NULL, NULL },
@@ -6388,7 +7363,7 @@ static const GActionEntry kAppActions[] = {
     { "fold-current-level",  action_fold_current_level,  NULL, NULL, NULL },
     { "unfold-current-level",action_unfold_current_level,NULL, NULL, NULL },
     { "trim-and-save",       action_trim_and_save,       NULL, NULL, NULL },
-    { "toggle-tab-bar-wrap", action_toggle_tab_bar_wrap, NULL, NULL, NULL },
+    { "toggle-tab-bar-wrap", action_toggle_tab_bar_wrap, NULL, "false", NULL },
     { "sort-tabs-name-asc",  action_sort_tabs_name_asc,  NULL, NULL, NULL },
     { "sort-tabs-name-desc", action_sort_tabs_name_desc, NULL, NULL, NULL },
     { "sort-tabs-ext-asc",   action_sort_tabs_ext_asc,   NULL, NULL, NULL },
@@ -6396,9 +7371,9 @@ static const GActionEntry kAppActions[] = {
     { "sort-tabs-path-asc",  action_sort_tabs_path_asc,  NULL, NULL, NULL },
     { "sort-tabs-path-desc", action_sort_tabs_path_desc, NULL, NULL, NULL },
     /* G12.8 EOL */
-    { "eol-crlf",            action_eol_crlf,            NULL, NULL, NULL },
-    { "eol-lf",              action_eol_lf,              NULL, NULL, NULL },
-    { "eol-cr",              action_eol_cr,              NULL, NULL, NULL },
+    { "eol-crlf",            action_eol_crlf,            NULL, "false", NULL },
+    { "eol-lf",              action_eol_lf,              NULL, "false", NULL },
+    { "eol-cr",              action_eol_cr,              NULL, "false", NULL },
     /* G12.9 Blank ops */
     { "trim-trailing",           action_trim_trailing,           NULL, NULL, NULL },
     { "trim-leading",            action_trim_leading,            NULL, NULL, NULL },
@@ -6413,7 +7388,7 @@ static const GActionEntry kAppActions[] = {
     { "remove-blank-lines",  action_remove_blank_lines,  NULL, NULL, NULL },
     /* G12.13/14 Modes */
     { "column-mode",         action_column_mode,         NULL, NULL, NULL },
-    { "toggle-readonly",     action_toggle_readonly,     NULL, NULL, NULL },
+    { "toggle-readonly",     action_toggle_readonly,     NULL, "false", NULL },
     /* G13 Bookmarks */
     { "bookmark-toggle",        action_bookmark_toggle,        NULL, NULL, NULL },
     { "bookmark-next",          action_bookmark_next,          NULL, NULL, NULL },
@@ -6458,7 +7433,7 @@ static const GActionEntry kAppActions[] = {
     /* G15 Command Palette */
     { "command-palette",     action_command_palette,     NULL, NULL, NULL },
     /* G20 Tab polish */
-    { "tab-pin-toggle",      action_tab_pin_toggle,      NULL, NULL, NULL },
+    { "tab-pin-toggle",      action_tab_pin_toggle,      NULL, "false", NULL },
     { "tab-set-color",       action_tab_set_color,       "i",  NULL, NULL },
     { "move-to-vview",       action_move_vview,          NULL, NULL, NULL },
     { "clone-to-vview",      action_clone_vview,         NULL, NULL, NULL },
@@ -6476,9 +7451,9 @@ static const GActionEntry kAppActions[] = {
     /* View extras */
     { "hide-lines",          action_hide_lines,          NULL, NULL, NULL },
     { "show-lines",          action_show_lines,          NULL, NULL, NULL },
-    { "text-dir-ltr",        action_text_dir_ltr,        NULL, NULL, NULL },
-    { "text-dir-rtl",        action_text_dir_rtl,        NULL, NULL, NULL },
-    { "toggle-monitoring",   action_toggle_monitoring,   NULL, NULL, NULL },
+    { "text-dir-ltr",        action_text_dir_ltr,        NULL, "false", NULL },
+    { "text-dir-rtl",        action_text_dir_rtl,        NULL, "false", NULL },
+    { "toggle-monitoring",   action_toggle_monitoring,   NULL, "false", NULL },
     /* File */
     { "move-to-trash",       action_move_to_trash,       NULL, NULL, NULL },
     /* Reload-with-<encoding> — parametric, takes encoding display name. */
@@ -6496,7 +7471,7 @@ static const GActionEntry kAppActions[] = {
     { "ac-function-hint-stop", action_function_param_hint_cancel,NULL, NULL, NULL },
     { "ac-select",             action_autocomplete_select,      NULL, NULL, NULL },
     /* G39 Spell check */
-    { "spell-toggle",          action_spell_toggle,             NULL, NULL, NULL },
+    { "spell-toggle",          action_spell_toggle,             NULL, "false", NULL },
     { "spell-check-doc",       action_spell_check_doc,          NULL, NULL, NULL },
     /* G34 Find extras */
     { "find-all-current",      action_find_all_current,         NULL, NULL, NULL },
@@ -6605,6 +7580,13 @@ static const GActionEntry *wrap_recordable_entries(void) {
 static void set_accel(GtkApplication *app, const char *action_detail,
                       const char *accel) {
     const char *accels[2] = { accel, NULL };
+    gtk_application_set_accels_for_action(app, action_detail, accels);
+}
+
+/* GAP-151b — two bindings for one action (Ctrl+PgDn AND Ctrl+Tab). */
+static void set_accel2(GtkApplication *app, const char *action_detail,
+                       const char *a1, const char *a2) {
+    const char *accels[3] = { a1, a2, NULL };
     gtk_application_set_accels_for_action(app, action_detail, accels);
 }
 
@@ -6746,6 +7728,12 @@ static GMenuModel *build_menu_model(void)
         g_menu_append(print_group, "Print Now", "app.print-now");
         g_menu_append_section(file, NULL, G_MENU_MODEL(print_group));
         g_object_unref(print_group);
+    }
+    {   /* GAP-151a — Windows N++ File menu ends with Exit. */
+        GMenu *exit_group = g_menu_new();
+        g_menu_append(exit_group, "Exit", "app.quit");
+        g_menu_append_section(file, NULL, G_MENU_MODEL(exit_group));
+        g_object_unref(exit_group);
     }
     g_menu_append_submenu(bar, "_File", G_MENU_MODEL(file));
     g_object_unref(file);
@@ -6922,6 +7910,9 @@ static GMenuModel *build_menu_model(void)
             g_menu_append(eol, "Unix (LF)",       "app.eol-lf");
             g_menu_append(eol, "Old Mac (CR)",    "app.eol-cr");
             g_menu_append_submenu(submenus, "EOL Conversion", G_MENU_MODEL(eol));
+            /* GAP-172 — keep a ref for the status bar's EOL token popup. */
+            if (g_eol_menu) g_object_unref(g_eol_menu);
+            g_eol_menu = g_object_ref(eol);
             g_object_unref(eol);
         }
         /* Blank Operations */
@@ -6960,6 +7951,14 @@ static GMenuModel *build_menu_model(void)
             g_menu_append(ps2, "Paste RTF Content",    "app.paste-rtf");
             g_menu_append_section(ps, NULL, G_MENU_MODEL(ps2));
             g_object_unref(ps2);
+            /* GAP-171 (macOS 48335e2, issue #299) — readable paste that keeps
+             * the hrefs from HTML/RTF clipboard flavours as Markdown-style
+             * [text](url), so links survive in plain text. No english.xml
+             * key on macOS either — untranslated by design. */
+            GMenu *ps3 = g_menu_new();
+            g_menu_append(ps3, "Paste with Hyperlinks", "app.paste-hyperlinks");
+            g_menu_append_section(ps, NULL, G_MENU_MODEL(ps3));
+            g_object_unref(ps3);
             g_menu_append_submenu(submenus, "Paste Special", G_MENU_MODEL(ps));
             g_object_unref(ps);
         }
@@ -7423,35 +8422,27 @@ static GMenuModel *build_menu_model(void)
         g_object_unref(mi);
     }
     {
+        /* GAP-121 (macOS af362ea) — the Character-sets submenu derives
+         * entirely from the shared table in encoding.c: 16 category
+         * submenus, Windows Notepad_plus.rc order and spellings. Item
+         * label = table title, action target = the canonical display
+         * name (checkmarks come from the stateful set-encoding action;
+         * the status bar shows the same display string). */
         GMenu *cs = g_menu_new();
-        struct { const char *region; const char **encs; size_t n; } regions[] = {
-            { "Western European", (const char *[]){
-                "Windows-1252", "ISO-8859-1", "ISO-8859-15" }, 3 },
-            { "Central European", (const char *[]){
-                "Windows-1250", "ISO-8859-2" }, 2 },
-            { "Cyrillic", (const char *[]){
-                "Windows-1251", "KOI8-R" }, 2 },
-            /* GAP-94b — Greek/Turkish/Baltic to match macOS Character sets. */
-            { "Greek", (const char *[]){
-                "Windows-1253", "ISO-8859-7" }, 2 },
-            { "Turkish", (const char *[]){
-                "Windows-1254", "ISO-8859-9" }, 2 },
-            { "Baltic", (const char *[]){
-                "Windows-1257", "ISO-8859-13" }, 2 },
-            { "East Asian", (const char *[]){
-                "Shift-JIS", "GB18030", "Big5", "EUC-KR" }, 4 },
-        };
-        for (size_t r = 0; r < G_N_ELEMENTS(regions); r++) {
-            GMenu *region_menu = g_menu_new();
-            for (size_t i = 0; i < regions[r].n; i++) {
-                GMenuItem *mi = g_menu_item_new(regions[r].encs[i], NULL);
-                g_menu_item_set_action_and_target(mi, "app.set-encoding", "s",
-                                                  regions[r].encs[i]);
-                g_menu_append_item(region_menu, mi);
+        int n = 0;
+        const NppCharsetRow *rows = npp_charset_table(&n);
+        for (int i = 0; i < n; ) {
+            const char *cat = rows[i].category;
+            GMenu *sub = g_menu_new();
+            for (; i < n && strcmp(rows[i].category, cat) == 0; i++) {
+                GMenuItem *mi = g_menu_item_new(rows[i].title, NULL);
+                g_menu_item_set_action_and_target(mi, "app.set-encoding",
+                                                  "s", rows[i].display);
+                g_menu_append_item(sub, mi);
                 g_object_unref(mi);
             }
-            g_menu_append_submenu(cs, regions[r].region, G_MENU_MODEL(region_menu));
-            g_object_unref(region_menu);
+            g_menu_append_submenu(cs, cat, G_MENU_MODEL(sub));
+            g_object_unref(sub);
         }
         g_menu_append_submenu(enc_menu, "Character sets", G_MENU_MODEL(cs));
         g_object_unref(cs);
@@ -7468,6 +8459,9 @@ static GMenuModel *build_menu_model(void)
         g_object_unref(cv);
     }
     g_menu_append_submenu(bar, "_Encoding", G_MENU_MODEL(enc_menu));
+    /* GAP-172 — keep a ref for the status bar's encoding token popup. */
+    if (g_encoding_menu) g_object_unref(g_encoding_menu);
+    g_encoding_menu = g_object_ref(enc_menu);
     g_object_unref(enc_menu);
 
     /* Language — alphabetical letter-grouped submenus; populated by
@@ -7607,6 +8601,18 @@ static GMenuModel *build_menu_model(void)
         g_menu_append_section(run_menu, NULL, G_MENU_MODEL(grp));
         g_object_unref(grp);
     }
+    /* GAP-145 — dynamic user-command section (macOS rebuildRunMenu):
+     * saved shortcuts.xml <UserDefinedCommands> entries appear here,
+     * between the canned helpers and the Modify/Delete item. run.c owns
+     * the refill; an empty section renders nothing. */
+    {
+        GMenu *user_sec = g_menu_new();
+        g_menu_append_section(run_menu, NULL, G_MENU_MODEL(user_sec));
+        run_menu_set_section(GTK_APPLICATION(g_application_get_default()),
+                             user_sec);
+        g_object_unref(user_sec);
+        run_menu_rebuild();   /* GAP-145 — populate from shortcuts.xml */
+    }
     g_menu_append(run_menu, "Modify Shortcut/Delete Command…", "app.modify-shortcut-run");
     g_menu_append_submenu(bar, "_Run", G_MENU_MODEL(run_menu));
     g_object_unref(run_menu);
@@ -7708,6 +8714,67 @@ static GMenuModel *build_menu_model(void)
     g_object_unref(plugins);
 
     /* Help */
+    /* ── Window (GAP-96 — macOS MenuBuilder.mm:946-971, Linux-sensible
+     * subset: the Minimize/Zoom/Fill/tiling family belongs to the WM). */
+    GMenu *winm = g_menu_new();
+    {
+        GMenu *grp = g_menu_new();
+        GMenu *sb = g_menu_new();
+        g_menu_append(sb, "File Name A to Z", "app.sort-tabs-name-asc");
+        g_menu_append(sb, "File Name Z to A", "app.sort-tabs-name-desc");
+        g_menu_append(sb, "File Type A to Z", "app.sort-tabs-ext-asc");
+        g_menu_append(sb, "File Type Z to A", "app.sort-tabs-ext-desc");
+        g_menu_append(sb, "Full Path A to Z", "app.sort-tabs-path-asc");
+        g_menu_append(sb, "Full Path Z to A", "app.sort-tabs-path-desc");
+        g_menu_append_submenu(grp, "Sort By", G_MENU_MODEL(sb));
+        g_object_unref(sb);
+        g_menu_append(grp, "Windows…",   "app.windows-list");
+        g_menu_append(grp, "New Window", "app.new-window");
+        g_menu_append_section(winm, NULL, G_MENU_MODEL(grp));
+        g_object_unref(grp);
+    }
+#ifdef GDK_WINDOWING_X11
+    {
+        /* Only on X11 with >1 monitor (Wayland can't place toplevels). */
+        GdkDisplay *disp = gdk_display_get_default();
+        if (disp && GDK_IS_X11_DISPLAY(disp)) {
+            GListModel *mons = gdk_display_get_monitors(disp);
+            guint nmon = g_list_model_get_n_items(mons);
+            if (nmon > 1) {
+                GMenu *mg = g_menu_new();
+                GMenu *mm = g_menu_new();
+                for (guint mi = 0; mi < nmon; mi++) {
+                    GdkMonitor *mon = g_list_model_get_item(mons, mi);
+                    GdkRectangle geo;
+                    gdk_monitor_get_geometry(mon, &geo);
+                    const char *model = gdk_monitor_get_model(mon);
+                    gchar *lbl = g_strdup_printf("Monitor %u — %s (%d×%d)",
+                        mi + 1, model ? model : "display",
+                        geo.width, geo.height);
+                    gchar *det = g_strdup_printf("app.move-to-monitor(%u)", mi);
+                    g_menu_append(mm, lbl, det);
+                    g_free(lbl); g_free(det);
+                    g_object_unref(mon);
+                }
+                g_menu_append_submenu(mg, "Move to Monitor",
+                                      G_MENU_MODEL(mm));
+                g_object_unref(mm);
+                g_menu_append_section(winm, NULL, G_MENU_MODEL(mg));
+                g_object_unref(mg);
+            }
+        }
+    }
+#endif
+    {
+        GMenu *grp = g_menu_new();
+        g_menu_append(grp, "Select Next Tab",     "app.tab-next");
+        g_menu_append(grp, "Select Previous Tab", "app.tab-prev");
+        g_menu_append_section(winm, NULL, G_MENU_MODEL(grp));
+        g_object_unref(grp);
+    }
+    g_menu_append_submenu(bar, "_Window", G_MENU_MODEL(winm));
+    g_object_unref(winm);
+
     GMenu *help = g_menu_new();
     g_menu_append(help, "Command Line Arguments…", "app.help-cli-args");
     g_menu_append(help, "Nextpad++ macOS Home",          "app.help-home");
@@ -7721,7 +8788,7 @@ static GMenuModel *build_menu_model(void)
          * Updates" can be refreshed after a check. */
         GMenu *upd_grp = g_menu_new();
         g_menu_append(upd_grp, "Check for Updates…", "app.check-updates");
-        g_menu_append(upd_grp, "Install nextpad++ Command Line Tool…",
+        g_menu_append(upd_grp, "Install Command Line Tools…",
                       "app.install-cli");
         g_menu_append_section(help, NULL, G_MENU_MODEL(upd_grp));
         g_updates_section = upd_grp;   /* kept alive by the menu tree */
@@ -7769,13 +8836,34 @@ static gboolean on_files_dropped(GtkDropTarget *dt, const GValue *value,
 /* GAP-49 — plugin panels dock into the same right-side host. Stored
  * here so plugin.c can attach frames after build time. */
 static GtkWidget *g_side_panel_host;
+/* GAP-184 — third dock region: the bottom strip (panels side-by-side)
+ * living in a vertical paned above the editor's own bottom area. */
+static GtkWidget *g_side_panel_host_bottom;
+static GtkWidget *g_bottom_dock_paned;
+/* GAP-123 (macOS 2ccf0d9) — second host on the LEFT edge; panels move
+ * between the two via the title-bar move-dock button. */
+static GtkWidget *g_side_panel_host_left;
+
+/* GAP-123 — a frame's host is wherever it currently sits (frames move
+ * between the two hosts), never the connect-time user_data. */
+static GtkWidget *frame_current_host(GtkWidget *frame) {
+    if (g_side_panel_host_left &&
+        gtk_widget_is_ancestor(frame, g_side_panel_host_left))
+        return g_side_panel_host_left;
+    if (g_side_panel_host_bottom &&
+        gtk_widget_is_ancestor(frame, g_side_panel_host_bottom))
+        return g_side_panel_host_bottom;
+    return g_side_panel_host;
+}
 
 static void on_panel_frame_show(GtkWidget *frame, gpointer user_data);
 static void on_panel_frame_hide(GtkWidget *frame, gpointer user_data);
 static void side_dock_register_frame(GtkWidget *frame);   /* GAP-99 */
+static void panel_apply_dock_side(GtkWidget *frame);      /* GAP-123 */
+static void panel_place_side(GtkWidget *frame, NppDockSide side);
 
 GtkWidget *main_plugin_panel_attach(const char *name, const char *title,
-                                    GtkWidget *content)
+                                    GtkWidget *content, int side_hint)
 {
     if (!g_side_panel_host || !content) return NULL;
     GtkWidget *frame = panel_frame_new(name, title, content, NULL, NULL);
@@ -7791,6 +8879,16 @@ GtkWidget *main_plugin_panel_attach(const char *name, const char *title,
     g_signal_connect(frame, "hide",
                      G_CALLBACK(on_panel_frame_hide), g_side_panel_host);
     side_dock_register_frame(frame);   /* GAP-99 */
+    panel_apply_dock_side(frame);      /* GAP-123 — movable + saved side */
+    /* GAP-185 — Windows-parity docking hint (NPPM_DMMREGASDCKDLG uMask):
+     * the plugin's requested default region applies only while the user
+     * has no remembered side for this panel (right = absent-default in
+     * panelstate — the macOS _hasDockKey gate). Deliberately NOT
+     * persisted: a hinted panel the user never moves follows its
+     * plugin's mask session after session, exactly like macOS. */
+    if ((side_hint == NPP_DOCK_LEFT || side_hint == NPP_DOCK_BOTTOM) &&
+        panelstate_side(name) == NPP_DOCK_RIGHT)
+        panel_place_side(frame, (NppDockSide)side_hint);
     return frame;
 }
 
@@ -7822,7 +8920,13 @@ static void on_hpaned_release(GtkGestureClick *g, int n_press,
  * restore runs during build_main_window, before the window maps): the
  * width target can't be computed yet, so apply it once the paned is
  * laid out. 50 ms poll, ~5 s give-up. */
-typedef struct { GtkWidget *paned; int width; int tries; } PendingPanedPos;
+typedef struct {
+    GtkWidget *paned;
+    int        width;
+    int        tries;
+    int        settle;  /* GAP-123 — re-assert rounds after first apply */
+    gboolean   left;    /* GAP-123 — panel pane is the paned's START child */
+} PendingPanedPos;
 
 static gboolean apply_pending_paned_pos(gpointer data) {
     PendingPanedPos *pp = data;
@@ -7834,10 +8938,19 @@ static gboolean apply_pending_paned_pos(gpointer data) {
         g_free(pp);
         return G_SOURCE_REMOVE;   /* never mapped — give up */
     }
-    int target = a.width - pp->width >= 200 ? a.width - pp->width : a.width / 2;
+    int target = a.width - pp->width >= 200
+        ? (pp->left ? pp->width : a.width - pp->width)
+        : a.width / 2;
     s_paned_programmatic = TRUE;
     gtk_paned_set_position(GTK_PANED(pp->paned), target);
     s_paned_programmatic = FALSE;
+    /* GAP-123 — with two side paneds nested ([left | [editor | right]])
+     * the inner paned's allocation changes when the outer one takes its
+     * position, invalidating a target computed from the early
+     * allocation. Re-assert from the LIVE allocation for a few more
+     * ticks so both panes converge on their saved widths regardless of
+     * which timer fires first. */
+    if (++pp->settle < 4) return G_SOURCE_CONTINUE;
     g_object_set_data(G_OBJECT(pp->paned), "npp-pending-pos", NULL);
     g_free(pp);
     return G_SOURCE_REMOVE;
@@ -7885,11 +8998,26 @@ static gboolean side_host_any_visible(GtkWidget *host) {
 #define MAX_DOCK_FRAMES 64
 static GtkWidget *s_dock_frames[MAX_DOCK_FRAMES]; /* registration = stack order */
 static int        s_dock_frame_n;
-static GtkWidget *s_chain_root;                   /* paned chain when N ≥ 2 */
-static GtkWidget *s_last_set[MAX_DOCK_FRAMES];    /* set at last rebuild */
-static int        s_last_set_n;
-static guint      s_redist_source;
-static int        s_redist_tries;
+
+/* GAP-123 — the chain state is PER HOST now that panels can dock on
+ * either side; it hangs off the host box as object data. */
+typedef struct {
+    GtkWidget *chain_root;                 /* paned chain when N ≥ 2 */
+    GtkWidget *last_set[MAX_DOCK_FRAMES];  /* set at last rebuild */
+    int        last_set_n;
+    guint      redist_source;
+    int        redist_tries;
+    gboolean   horizontal;                 /* GAP-184 — bottom strip */
+} DockChain;
+
+static DockChain *host_chain(GtkWidget *host) {
+    DockChain *dc = g_object_get_data(G_OBJECT(host), "npp-dock-chain");
+    if (!dc) {
+        dc = g_new0(DockChain, 1);
+        g_object_set_data_full(G_OBJECT(host), "npp-dock-chain", dc, g_free);
+    }
+    return dc;
+}
 
 static void side_dock_register_frame(GtkWidget *frame) {
     if (!frame || s_dock_frame_n >= MAX_DOCK_FRAMES) return;
@@ -7904,56 +9032,64 @@ static void side_dock_register_frame(GtkWidget *frame) {
  * wait for the inner paneds' own allocations. Retries until the chain
  * root is allocated (startup restore runs before the window maps). */
 static gboolean side_dock_redistribute_cb(gpointer d) {
-    (void)d;
-    if (!s_chain_root) { s_redist_source = 0; return G_SOURCE_REMOVE; }
+    DockChain *dc = d;
+    if (!dc->chain_root) { dc->redist_source = 0; return G_SOURCE_REMOVE; }
     GtkAllocation a;
-    gtk_widget_get_allocation(s_chain_root, &a);
-    if (a.height <= 1) {
-        if (++s_redist_tries < 600) return G_SOURCE_CONTINUE;
-        s_redist_source = 0;
+    gtk_widget_get_allocation(dc->chain_root, &a);
+    int extent = dc->horizontal ? a.width : a.height;   /* GAP-184 */
+    if (extent <= 1) {
+        if (++dc->redist_tries < 600) return G_SOURCE_CONTINUE;
+        dc->redist_source = 0;
         return G_SOURCE_REMOVE;   /* never mapped — give up */
     }
     int m = 1;
-    for (GtkWidget *p = s_chain_root; GTK_IS_PANED(p);
+    for (GtkWidget *p = dc->chain_root; GTK_IS_PANED(p);
          p = gtk_paned_get_end_child(GTK_PANED(p)))
         m++;
-    int slice = a.height / m;
-    for (GtkWidget *p = s_chain_root; GTK_IS_PANED(p);
+    int slice = extent / m;
+    for (GtkWidget *p = dc->chain_root; GTK_IS_PANED(p);
          p = gtk_paned_get_end_child(GTK_PANED(p)))
         gtk_paned_set_position(GTK_PANED(p), slice);
-    s_redist_source = 0;
+    dc->redist_source = 0;
     return G_SOURCE_REMOVE;
 }
 
-static void side_dock_schedule_redistribute(void) {
-    if (s_redist_source) g_source_remove(s_redist_source);
-    s_redist_tries  = 0;
-    s_redist_source = g_timeout_add(16, side_dock_redistribute_cb, NULL);
+static void side_dock_schedule_redistribute(DockChain *dc) {
+    if (dc->redist_source) g_source_remove(dc->redist_source);
+    dc->redist_tries  = 0;
+    dc->redist_source = g_timeout_add(16, side_dock_redistribute_cb, dc);
 }
 
 static void side_dock_chain_rebuild(GtkWidget *host) {
+    DockChain *dc = host_chain(host);
+    /* GAP-184 — the bottom strip stacks side-by-side: horizontal paneds
+     * (macOS flips the NSSplitView axis the same way). */
+    dc->horizontal =
+        g_object_get_data(G_OBJECT(host), "npp-dock-bottom") != NULL;
     GtkWidget *vis[MAX_DOCK_FRAMES];
     int n = 0;
     for (int i = 0; i < s_dock_frame_n; i++) {
         GtkWidget *f = s_dock_frames[i];
         GtkWidget *p = f ? gtk_widget_get_parent(f) : NULL;
         if (!p || !gtk_widget_get_visible(f)) continue;
-        /* Docked = in the host box or inside the current chain; a
-         * floating frame's parent is its float window — excluded. */
-        if (p != host && !(s_chain_root && gtk_widget_is_ancestor(f, s_chain_root)))
+        /* Docked = in THIS host box or inside THIS host's chain; a
+         * floating frame's parent is its float window, and a frame
+         * docked on the other side fails both tests — excluded. */
+        if (p != host &&
+            !(dc->chain_root && gtk_widget_is_ancestor(f, dc->chain_root)))
             continue;
         vis[n++] = f;
     }
 
     /* Unchanged set → keep the user's divider drags (the macOS rule). */
-    if (n == s_last_set_n) {
+    if (n == dc->last_set_n) {
         gboolean same = TRUE;
         for (int i = 0; i < n; i++)
-            if (vis[i] != s_last_set[i]) { same = FALSE; break; }
+            if (vis[i] != dc->last_set[i]) { same = FALSE; break; }
         if (same) return;
     }
-    memcpy(s_last_set, vis, sizeof(vis[0]) * (size_t)n);
-    s_last_set_n = n;
+    memcpy(dc->last_set, vis, sizeof(vis[0]) * (size_t)n);
+    dc->last_set_n = n;
 
     /* GAP-102 — the rebuild unparents frames; if the window's focused
      * widget sits inside the dock, GTK clears the focus chain across
@@ -7976,24 +9112,26 @@ static void side_dock_chain_rebuild(GtkWidget *host) {
      * that just went hidden is not in vis[] but still sits in the old
      * chain; dropping the root without rescuing it would finalize the
      * frame (and the panel content) with the paneds. */
-    if (s_chain_root) {
+    if (dc->chain_root) {
         for (int i = 0; i < s_dock_frame_n; i++) {
             GtkWidget *f = s_dock_frames[i];
-            if (!f || !gtk_widget_is_ancestor(f, s_chain_root)) continue;
+            if (!f || !gtk_widget_is_ancestor(f, dc->chain_root)) continue;
             g_object_ref(f);
             gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(f)), f);
             npp_box_pack(GTK_BOX(host), f, TRUE, 0);
             g_object_unref(f);
         }
-        gtk_box_remove(GTK_BOX(host), s_chain_root);
-        s_chain_root = NULL;
+        gtk_box_remove(GTK_BOX(host), dc->chain_root);
+        dc->chain_root = NULL;
     }
     if (n < 2) return;   /* 0/1 panels: no dividers; the box handles it */
 
     GtkWidget *tail = NULL;
     for (int i = 0; i < n - 1; i++) {
-        GtkWidget *pd = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
+        GtkWidget *pd = gtk_paned_new(dc->horizontal
+            ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL);
         gtk_widget_set_vexpand(pd, TRUE);
+        if (dc->horizontal) gtk_widget_set_hexpand(pd, TRUE);
         gtk_paned_set_shrink_start_child(GTK_PANED(pd), FALSE);
         gtk_paned_set_shrink_end_child(GTK_PANED(pd), FALSE);
         /* Outer-height changes go to the bottom-most panel (macOS: the
@@ -8001,7 +9139,7 @@ static void side_dock_chain_rebuild(GtkWidget *host) {
         gtk_paned_set_resize_start_child(GTK_PANED(pd), FALSE);
         gtk_paned_set_resize_end_child(GTK_PANED(pd), TRUE);
         if (tail) gtk_paned_set_end_child(GTK_PANED(tail), pd);
-        else      s_chain_root = pd;
+        else      dc->chain_root = pd;
         g_object_ref(vis[i]);
         gtk_box_remove(GTK_BOX(host), vis[i]);
         gtk_paned_set_start_child(GTK_PANED(pd), vis[i]);
@@ -8012,8 +9150,65 @@ static void side_dock_chain_rebuild(GtkWidget *host) {
     gtk_box_remove(GTK_BOX(host), vis[n - 1]);
     gtk_paned_set_end_child(GTK_PANED(tail), vis[n - 1]);
     g_object_unref(vis[n - 1]);
-    npp_box_pack(GTK_BOX(host), s_chain_root, TRUE, 0);
-    side_dock_schedule_redistribute();
+    npp_box_pack(GTK_BOX(host), dc->chain_root, TRUE, 0);
+    side_dock_schedule_redistribute(dc);
+    if (g_getenv("NPP_PANEL_DEBUG"))
+        g_message("[panel] chain rebuilt: n=%d horizontal=%d",
+                  n, dc->horizontal);
+}
+
+/* GAP-184 — deferred bottom-strip expansion (the 6455974 lesson carried
+ * as design: expand from the PERSISTED height, never the live frame, and
+ * defer until the paned is allocated — startup restore runs pre-map). */
+typedef struct { GtkWidget *paned; int strip; int tries; } BottomPending;
+
+static gboolean apply_bottom_pending(gpointer d)
+{
+    BottomPending *bp = d;
+    GtkAllocation a;
+    gtk_widget_get_allocation(bp->paned, &a);
+    if (a.height <= 1) {
+        if (++bp->tries < 600) return G_SOURCE_CONTINUE;
+        g_object_set_data(G_OBJECT(bp->paned), "npp-bottom-pending", NULL);
+        g_free(bp);
+        return G_SOURCE_REMOVE;
+    }
+    int strip = bp->strip > 0 ? bp->strip : MAX(160, a.height * 3 / 10);
+    if (strip > a.height - 200) strip = MAX(120, a.height - 200);
+    s_paned_programmatic = TRUE;
+    gtk_paned_set_position(GTK_PANED(bp->paned), a.height - strip);
+    s_paned_programmatic = FALSE;
+    if (g_getenv("NPP_PANEL_DEBUG"))
+        g_message("[panel] bottom deferred apply: H=%d strip=%d pos=%d",
+                  a.height, strip, a.height - strip);
+    g_object_set_data(G_OBJECT(bp->paned), "npp-bottom-pending", NULL);
+    g_free(bp);
+    return G_SOURCE_REMOVE;
+}
+
+static void bottom_strip_expand(GtkWidget *frame)
+{
+    if (!g_bottom_dock_paned) return;
+    int saved = panelstate_saved_height(frame);
+    GtkAllocation a;
+    gtk_widget_get_allocation(g_bottom_dock_paned, &a);
+    if (a.height <= 1) {
+        BottomPending *bp = g_object_get_data(G_OBJECT(g_bottom_dock_paned),
+                                              "npp-bottom-pending");
+        if (bp) { bp->strip = saved; return; }   /* newer open wins */
+        bp = g_new0(BottomPending, 1);
+        bp->paned = g_bottom_dock_paned;
+        bp->strip = saved;
+        g_object_set_data(G_OBJECT(g_bottom_dock_paned),
+                          "npp-bottom-pending", bp);
+        g_timeout_add(50, apply_bottom_pending, bp);
+        return;
+    }
+    int strip = saved > 0 ? saved : MAX(160, a.height * 3 / 10);
+    if (strip > a.height - 200) strip = MAX(120, a.height - 200);
+    s_paned_programmatic = TRUE;
+    gtk_paned_set_position(GTK_PANED(g_bottom_dock_paned), a.height - strip);
+    s_paned_programmatic = FALSE;
 }
 
 static void side_host_recount(GtkWidget *host, GtkWidget *opened_frame) {
@@ -8021,6 +9216,31 @@ static void side_host_recount(GtkWidget *host, GtkWidget *opened_frame) {
     GtkWidget *paned = GTK_WIDGET(g_object_get_data(G_OBJECT(host),
                                                     "npp-hpaned"));
     side_dock_chain_rebuild(host);   /* GAP-99 — re-nest on set change */
+    /* GAP-184 — the bottom strip expands/collapses through its own
+     * vertical paned; the side branches below are width logic. Collapse
+     * = hide the host (GtkPaned drops the handle for a hidden child and
+     * hands the space back — no divider-thickness games needed, unlike
+     * the macOS NSSplitView fight in 6455974). Expand only when the
+     * strip was collapsed: stacking a second panel into an open strip
+     * must never jump the height the user chose (GAP-82 rule). */
+    if (host == g_side_panel_host_bottom) {
+        gboolean was_hidden = !gtk_widget_get_visible(host);
+        if (side_host_any_visible(host)) {
+            gtk_widget_show(host);
+            if (was_hidden) bottom_strip_expand(opened_frame);
+        } else {
+            gtk_widget_hide(host);
+        }
+        if (g_getenv("NPP_PANEL_DEBUG"))
+            g_message("[panel] bottom host: visible=%d pos=%d",
+                      side_host_any_visible(host),
+                      g_bottom_dock_paned
+                        ? gtk_paned_get_position(GTK_PANED(g_bottom_dock_paned))
+                        : -1);
+        if (!s_tb_sync_idle)
+            s_tb_sync_idle = g_idle_add(tb_sync_idle_cb, NULL);
+        return;
+    }
     if (side_host_any_visible(host)) {
         /* GAP-82 (macOS 619750a): position the divider only when the
          * pane was COLLAPSED — stacking a second panel into an open
@@ -8036,21 +9256,30 @@ static void side_host_recount(GtkWidget *host, GtkWidget *opened_frame) {
              * paned.width - position, same formula the save side uses, so
              * the handle bias cancels out. */
             int w = panelstate_saved_width(frame);
+            /* GAP-123 — the left host is the paned's START child, so
+             * its width IS the divider position (the right host's is
+             * paned.width − position). */
+            gboolean left =
+                g_object_get_data(G_OBJECT(host), "npp-dock-left") != NULL;
             if (a.width <= 1) {
                 /* Paned not laid out yet (startup restore) — defer. */
                 PendingPanedPos *pp = g_object_get_data(G_OBJECT(paned),
                                                         "npp-pending-pos");
                 if (pp) {
                     pp->width = w;   /* newer open wins */
+                    pp->left  = left;
                 } else {
                     pp = g_new0(PendingPanedPos, 1);
                     pp->paned = paned;
                     pp->width = w;
+                    pp->left  = left;
                     g_object_set_data(G_OBJECT(paned), "npp-pending-pos", pp);
                     g_timeout_add(50, apply_pending_paned_pos, pp);
                 }
             } else {
-                int target = a.width - w >= 200 ? a.width - w : a.width / 2;
+                int target = a.width - w >= 200
+                    ? (left ? w : a.width - w)
+                    : a.width / 2;
                 s_paned_programmatic = TRUE;
                 gtk_paned_set_position(GTK_PANED(paned), target);
                 s_paned_programmatic = FALSE;
@@ -8064,19 +9293,112 @@ static void side_host_recount(GtkWidget *host, GtkWidget *opened_frame) {
 }
 
 static void on_panel_frame_show(GtkWidget *frame, gpointer user_data) {
-    side_host_recount(GTK_WIDGET(user_data), frame);
+    (void)user_data;   /* GAP-123 — resolve the CURRENT host, not the
+                        * connect-time one; frames move between hosts. */
+    side_host_recount(frame_current_host(frame), frame);
 }
 
 static void on_panel_frame_hide(GtkWidget *frame, gpointer user_data) {
-    (void)frame;
-    side_host_recount(GTK_WIDGET(user_data), NULL);
+    (void)user_data;
+    /* A hidden frame is still parented in its host (box or chain), so
+     * the ancestor walk resolves the right side. */
+    side_host_recount(frame_current_host(frame), NULL);
 }
 
 /* GAP-98 — floating.c moves frames in/out of the dock without any
- * show/hide emission; it calls this hook after each transition. */
+ * show/hide emission; it calls this hook after each transition.
+ * GAP-123: recount BOTH hosts — a pop-out from the left host must
+ * collapse the left pane even though dock-back targets the right. */
 static void side_host_dock_changed(GtkWidget *frame_or_null) {
     if (g_side_panel_host)
         side_host_recount(g_side_panel_host, frame_or_null);
+    if (g_side_panel_host_left)
+        side_host_recount(g_side_panel_host_left, NULL);
+    if (g_side_panel_host_bottom)                       /* GAP-184 */
+        side_host_recount(g_side_panel_host_bottom, NULL);
+}
+
+/* GAP-184 — host for a dock region (macOS _hostForSide:). */
+static GtkWidget *host_for_side(NppDockSide side) {
+    switch (side) {
+    case NPP_DOCK_LEFT:   return g_side_panel_host_left;
+    case NPP_DOCK_BOTTOM: return g_side_panel_host_bottom;
+    case NPP_DOCK_RIGHT:  default: return g_side_panel_host;
+    }
+}
+
+/* GAP-184 — per-region frame minimums: side stacks floor the HEIGHT
+ * (title bar + sliver, 40), the bottom strip floors the WIDTH (150 —
+ * the macOS horizontal minimum) so side-by-side dividers can't crush a
+ * panel to nothing. */
+static void panel_frame_apply_min(GtkWidget *frame, NppDockSide side) {
+    if (side == NPP_DOCK_BOTTOM)
+        gtk_widget_set_size_request(frame, 150, 40);
+    else
+        gtk_widget_set_size_request(frame, -1, 40);
+}
+
+/* GAP-123/184 — the panel_frame dock-button hook: reparent the frame
+ * into the host for the requested region, persist the side, refresh the
+ * chrome (macOS _movePanel:toSide:). Popped frames never show the
+ * buttons (chrome collapses), so the frame is always docked here. */
+static void panel_move_dock_side(GtkWidget *frame, NppDockSide side) {
+    if (!frame) return;
+    GtkWidget *src = frame_current_host(frame);
+    GtkWidget *dst = host_for_side(side);
+    if (!dst || src == dst) return;
+
+    /* Same focus rescue as the chain rebuild — the reparent unparents
+     * the frame with the focus chain live. */
+    GtkRoot *root = gtk_widget_get_root(frame);
+    if (GTK_IS_WINDOW(root)) {
+        GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(root));
+        if (focus && gtk_widget_is_ancestor(focus, frame)) {
+            GtkWidget *sci = current_sci();
+            if (sci) gtk_widget_grab_focus(sci);
+            else     gtk_window_set_focus(GTK_WINDOW(root), NULL);
+        }
+    }
+
+    g_object_ref(frame);
+    gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(frame)), frame);
+    npp_box_pack(GTK_BOX(dst), frame, TRUE, 0);
+    g_object_unref(frame);
+
+    panel_frame_set_dock_side(frame, side);
+    panel_frame_apply_min(frame, side);
+    const char *nm = panel_frame_get_name(frame);
+    if (nm) panelstate_note_side_v(nm, side);
+    if (g_getenv("NPP_PANEL_DEBUG"))
+        g_message("[panel] move %s -> %s", nm ? nm : "?",
+                  side == NPP_DOCK_LEFT ? "left" :
+                  side == NPP_DOCK_BOTTOM ? "bottom" : "right");
+
+    side_host_recount(src, NULL);
+    side_host_recount(dst, gtk_widget_get_visible(frame) ? frame : NULL);
+}
+
+/* GAP-123/184 — apply a persisted dock region to a (hidden, box-packed)
+ * frame at build/attach time, and enable its dock buttons. */
+static void panel_apply_dock_side(GtkWidget *frame) {
+    panel_frame_set_movable(frame, TRUE);
+    const char *nm = panel_frame_get_name(frame);
+    if (!nm) return;
+    panel_place_side(frame, panelstate_side(nm));
+}
+
+/* Reparent a (hidden, box-packed) frame into the host for `side` without
+ * touching panelstate — shared by the persisted-side apply above and the
+ * GAP-185 plugin dock hint. Right is where frames are born; no-op. */
+static void panel_place_side(GtkWidget *frame, NppDockSide side) {
+    GtkWidget *dst = host_for_side(side);
+    if (side == NPP_DOCK_RIGHT || !dst) return;
+    g_object_ref(frame);
+    gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(frame)), frame);
+    npp_box_pack(GTK_BOX(dst), frame, TRUE, 0);
+    g_object_unref(frame);
+    panel_frame_set_dock_side(frame, side);
+    panel_frame_apply_min(frame, side);
 }
 
 /* GAP-82 — a user drag of the hpaned divider resized the side pane:
@@ -8090,8 +9412,29 @@ static void on_hpaned_position(GObject *paned, GParamSpec *pspec,
     if (!gtk_widget_get_visible(GTK_WIDGET(host))) return;
     GtkAllocation a;
     gtk_widget_get_allocation(GTK_WIDGET(paned), &a);
-    int w = a.width - gtk_paned_get_position(GTK_PANED(paned));
-    panelstate_note_width(w);
+    /* GAP-123 — the left host is the paned's START child: its width IS
+     * the position; the right host's is width − position. Widths save
+     * only to panels docked in the dragged host. */
+    gboolean left =
+        g_object_get_data(G_OBJECT(host), "npp-dock-left") != NULL;
+    int pos = gtk_paned_get_position(GTK_PANED(paned));
+    panelstate_note_width_host(left ? pos : a.width - pos,
+                               GTK_WIDGET(host));
+}
+
+/* GAP-184 — a user drag of the bottom-strip divider resized the strip:
+ * remember the new HEIGHT for every panel docked in it (the vertical
+ * twin of on_hpaned_position; macOS _saveBottomPanelHeight). */
+static void on_bottom_paned_position(GObject *paned, GParamSpec *pspec,
+                                     gpointer host)
+{
+    (void)pspec;
+    if (s_paned_programmatic || !s_paned_user_drag) return;
+    if (!gtk_widget_get_visible(GTK_WIDGET(host))) return;
+    GtkAllocation a;
+    gtk_widget_get_allocation(GTK_WIDGET(paned), &a);
+    int h = a.height - gtk_paned_get_position(GTK_PANED(paned));
+    panelstate_note_height_host(h, GTK_WIDGET(host));
 }
 
 /* ------------------------------------------------------------------ */
@@ -8106,14 +9449,17 @@ static gboolean on_window_delete(GtkWindow *w, gpointer ud)
      * toplevel starts tearing down and size queries become unreliable. */
     if (g_window) {
         int ww = 0, wh = 0, wx = 0, wy = 0;
-        gtk_window_get_size    (GTK_WINDOW(g_window), &ww, &wh);
-        gtk_window_get_position(GTK_WINDOW(g_window), &wx, &wy);
+        gtk_window_get_size(GTK_WINDOW(g_window), &ww, &wh);
+        npp_window_get_origin(GTK_WINDOW(g_window), &wx, &wy);  /* GH #7 */
         gboolean maxim = gtk_window_is_maximized(GTK_WINDOW(g_window));
         session_stash_geometry(ww, wh, wx, wy, maxim);
     }
     /* Capture session before tabs start closing so paths + caret positions
-     * are still readable. session_save() silently skips Untitled docs. */
-    if (!g_cli_nosession)
+     * are still readable. session_save() silently skips Untitled docs.
+     * GAP-132 — gate on the pref exactly like action_quit: this route
+     * previously checked only -nosession, so closing via the WM ✕ with
+     * "Remember session" OFF overwrote the stored session.xml. */
+    if (session_persistence_enabled())
         session_save();
     /* GAP-82/83 — final width/float capture + freeze (this quit route
      * never ran prefs_save at all before; the freeze writes config). */
@@ -8134,29 +9480,59 @@ static void sresults_panel_close(GtkWidget *frame, gpointer user)
     searchresults_set_visible(FALSE);
 }
 
-/* macOS #174 — double-click on the status bar's language token pops the
- * live Language menu at the label. One-shot GtkPopoverMenu; teardown is
+/* macOS #174 / GAP-172 (a5959dd #313) — double-click on a status-bar
+ * token pops the matching LIVE menu-bar model at the label (Language,
+ * Encoding, EOL Conversion). One-shot GtkPopoverMenu; teardown is
  * deferred out of the closed emission (same pattern as npp_menu.c). */
-static gboolean lang_popup_teardown_idle(gpointer w)
+static gboolean statusbar_popup_teardown_idle(gpointer w)
 {
     gtk_widget_unparent(GTK_WIDGET(w));
     return G_SOURCE_REMOVE;
 }
-static void on_lang_popup_closed(GtkPopover *p, gpointer ud)
+static void on_statusbar_popup_closed(GtkPopover *p, gpointer ud)
 {
     (void)ud;
-    g_idle_add_full(G_PRIORITY_HIGH, lang_popup_teardown_idle, p, NULL);
+    g_idle_add_full(G_PRIORITY_HIGH, statusbar_popup_teardown_idle, p, NULL);
 }
-static void statusbar_open_language_menu(GtkWidget *anchor)
+static void statusbar_open_menu(GMenu *model, GtkWidget *anchor)
 {
-    if (!g_language_menu) return;
-    GtkWidget *pop =
-        gtk_popover_menu_new_from_model(G_MENU_MODEL(g_language_menu));
+    if (!model || !anchor) return;
+    GtkWidget *pop = gtk_popover_menu_new_from_model(G_MENU_MODEL(model));
     gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
     gtk_popover_set_position(GTK_POPOVER(pop), GTK_POS_TOP);
     gtk_widget_set_parent(pop, anchor);
-    g_signal_connect(pop, "closed", G_CALLBACK(on_lang_popup_closed), NULL);
+    g_signal_connect(pop, "closed", G_CALLBACK(on_statusbar_popup_closed), NULL);
     gtk_popover_popup(GTK_POPOVER(pop));
+}
+static void statusbar_open_language_menu(GtkWidget *anchor)
+{
+    statusbar_open_menu(g_language_menu, anchor);
+}
+static void statusbar_open_encoding_menu(GtkWidget *anchor)
+{
+    statusbar_open_menu(g_encoding_menu, anchor);
+}
+static void statusbar_open_eol_menu(GtkWidget *anchor)
+{
+    statusbar_open_menu(g_eol_menu, anchor);
+}
+/* GAP-172 — INS/OVR has no menu (Windows parity either): toggle overtype
+ * on the current editor and refresh the token right away (SCN_UPDATEUI
+ * would only catch it on the next caret move). */
+static void statusbar_toggle_overtype(GtkWidget *anchor)
+{
+    (void)anchor;
+    if (!current_sci()) return;
+    sci_send(SCI_EDITTOGGLEOVERTYPE, 0, 0);
+    statusbar_set_overtype(sci_send(SCI_GETOVERTYPE, 0, 0) != 0);
+}
+/* GAP-173 — the Zoom token resets through the same resetZoom: routing
+ * as View ▸ Zoom (GAP-115: a focused zoomable panel wins, else the
+ * editor); SCN_ZOOM then refreshes the token. */
+static void statusbar_zoom_reset(GtkWidget *anchor)
+{
+    (void)anchor;
+    action_zoom_reset(NULL, NULL, NULL);
 }
 
 #if !GLIB_CHECK_VERSION(2, 74, 0)
@@ -8170,10 +9546,12 @@ static gboolean npp_restore_plugins_once(gpointer d)
 }
 #endif
 
+static void on_main_window_active(GObject *win, GParamSpec *ps, gpointer ud);
 static void build_main_window(GtkApplication *app)
 {
     g_window = GTK_APPLICATION_WINDOW(gtk_application_window_new(app));
     gtk_window_set_title(GTK_WINDOW(g_window), "Nextpad++");
+    g_signal_connect(g_window, "notify::is-active", G_CALLBACK(on_main_window_active), NULL);
     /* Restore saved frame from session.xml; fall back to 1280×760 — the
      * width that fits the 32-button toolbar without overflow, similar to
      * macOS's 1100×720 minimum content size. */
@@ -8183,8 +9561,13 @@ static void build_main_window(GtkApplication *app)
         if (session_get_saved_geometry(&sw, &sh, &sx, &sy, &smax)
             && sw > 200 && sh > 200) {
             gtk_window_set_default_size(GTK_WINDOW(g_window), sw, sh);
-            if (sx > -32768 && sy > -32768)
-                gtk_window_move(GTK_WINDOW(g_window), sx, sy);
+            /* GH #7 — position restores on first map (X11 only; the
+             * surface doesn't exist yet at this point). */
+            if (sx > NPP_POS_UNSET && sy > NPP_POS_UNSET) {
+                s_restore_x = sx; s_restore_y = sy;
+                g_signal_connect(g_window, "map",
+                                 G_CALLBACK(on_window_first_map), NULL);
+            }
             if (smax)
                 gtk_window_maximize(GTK_WINDOW(g_window));
         } else {
@@ -8213,6 +9596,7 @@ static void build_main_window(GtkApplication *app)
      * them via View → Panels. */
     GtkWidget *vbox     = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *toolbar  = toolbar_init(GTK_WIDGET(g_window));
+    g_toolbar_widget = toolbar;      /* GAP-154 — chrome-hiding handle */
     GtkWidget *primary  = editor_init(GTK_WIDGET(g_window));
     /* G14 — wrap primary in a horizontal GtkPaned with a hidden secondary
      * pane that hosts cloned Scintilla widgets sharing the document. */
@@ -8226,7 +9610,12 @@ static void build_main_window(GtkApplication *app)
     GtkWidget *gitpanel  = gitpanel_init(GTK_WIDGET(g_window));
     GtkWidget *mdpanel   = mdpreview_init(GTK_WIDGET(g_window));
     GtkWidget *statusbar = statusbar_init();
-    statusbar_set_language_dblclick(statusbar_open_language_menu);
+    g_statusbar_widget = statusbar;  /* GAP-154 — chrome-hiding handle */
+    statusbar_set_token_dblclick(STATUSBAR_TOKEN_LANG, statusbar_open_language_menu);
+    statusbar_set_token_dblclick(STATUSBAR_TOKEN_ENC,  statusbar_open_encoding_menu);
+    statusbar_set_token_dblclick(STATUSBAR_TOKEN_EOL,  statusbar_open_eol_menu);
+    statusbar_set_token_dblclick(STATUSBAR_TOKEN_OVR,  statusbar_toggle_overtype);
+    statusbar_set_token_dblclick(STATUSBAR_TOKEN_ZOOM, statusbar_zoom_reset);
 
     /* Q1 — match macOS: editor on LEFT, all side panels packed to RIGHT
      * inside a single side-panel host. macOS: MainWindowController.mm:2665
@@ -8277,8 +9666,27 @@ static void build_main_window(GtkApplication *app)
     GtkWidget *cliphistory_frame = cliphistoryw
         ? panel_frame_new("cliphistory", "Clipboard History", cliphistoryw, NULL, NULL) : NULL;
 
+    /* GAP-184 (macOS 8b22e9d) — bottom dock strip: [editor / bottom
+     * host] nested as the TOP pane of the search split, so Search
+     * Results keeps its exact divider semantics and stays at the very
+     * bottom, below the strip. Topology note: macOS's search split
+     * wraps the whole editor+sides area; the Linux one spans the editor
+     * column only, so the strip follows the Linux convention and spans
+     * the editor column — documented divergence (docs/13 GAP-184). */
+    GtkWidget *side_panel_host_bottom =
+        gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    g_side_panel_host_bottom = side_panel_host_bottom;
+    g_object_set_data(G_OBJECT(side_panel_host_bottom), "npp-dock-bottom",
+                      GINT_TO_POINTER(1));
+    GtkWidget *bottom_dock_paned = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
+    g_bottom_dock_paned = bottom_dock_paned;
+    gtk_paned_pack1(GTK_PANED(bottom_dock_paned), notebook, TRUE, FALSE);
+    gtk_paned_pack2(GTK_PANED(bottom_dock_paned), side_panel_host_bottom,
+                    FALSE, FALSE);
+    gtk_widget_hide(side_panel_host_bottom);   /* collapsed until a panel docks */
+
     GtkWidget *vpaned = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
-    gtk_paned_pack1(GTK_PANED(vpaned), notebook, TRUE, FALSE);
+    gtk_paned_pack1(GTK_PANED(vpaned), bottom_dock_paned, TRUE, FALSE);
     if (sresults_frame) gtk_paned_pack2(GTK_PANED(vpaned), sresults_frame, FALSE, FALSE);
 
     GtkWidget *side_panel_host = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -8320,6 +9728,49 @@ static void build_main_window(GtkApplication *app)
     g_signal_connect(hpaned1, "notify::position",
                      G_CALLBACK(on_hpaned_position), side_panel_host);
 
+    /* GAP-123 (macOS 2ccf0d9) — second host on the LEFT edge. The macOS
+     * 3-subview split [left | editor | right] becomes two nested paneds:
+     * hpaned0 = [left host | hpaned1] where hpaned1 = [editor | right].
+     * Both edge panes collapse when empty; panels move between hosts via
+     * the title-bar move-dock button. */
+    GtkWidget *side_panel_host_left = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    g_side_panel_host_left = side_panel_host_left;
+    g_object_set_data(G_OBJECT(side_panel_host_left), "npp-dock-left",
+                      GINT_TO_POINTER(1));
+    GtkWidget *hpaned0 = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_paned_pack1(GTK_PANED(hpaned0), side_panel_host_left, FALSE, TRUE);
+    gtk_paned_pack2(GTK_PANED(hpaned0), hpaned1,              TRUE,  FALSE);
+    g_object_set_data(G_OBJECT(side_panel_host_left), "npp-hpaned", hpaned0);
+    {
+        GtkGesture *g = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), GDK_BUTTON_PRIMARY);
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g),
+                                                   GTK_PHASE_CAPTURE);
+        g_signal_connect(g, "pressed",  G_CALLBACK(on_hpaned_press),   hpaned0);
+        g_signal_connect(g, "released", G_CALLBACK(on_hpaned_release), hpaned0);
+        gtk_widget_add_controller(hpaned0, GTK_EVENT_CONTROLLER(g));
+    }
+    g_signal_connect(hpaned0, "notify::position",
+                     G_CALLBACK(on_hpaned_position), side_panel_host_left);
+    /* Starts empty — collapse until a panel moves in. */
+    gtk_widget_hide(side_panel_host_left);
+
+    /* GAP-184 — bottom-strip divider: same user-drag gating as the side
+     * panes, saving the strip HEIGHT (paned height − position) to every
+     * panel docked in the strip. */
+    {
+        GtkGesture *g = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), GDK_BUTTON_PRIMARY);
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g),
+                                                   GTK_PHASE_CAPTURE);
+        g_signal_connect(g, "pressed",  G_CALLBACK(on_hpaned_press),   bottom_dock_paned);
+        g_signal_connect(g, "released", G_CALLBACK(on_hpaned_release), bottom_dock_paned);
+        gtk_widget_add_controller(bottom_dock_paned, GTK_EVENT_CONTROLLER(g));
+    }
+    g_signal_connect(bottom_dock_paned, "notify::position",
+                     G_CALLBACK(on_bottom_paned_position),
+                     side_panel_host_bottom);
+
     /* Q14 — wire each frame's show/hide to the host visibility counter. */
     GtkWidget *side_frames[] = {
         doclist_frame, workspace_frame, funclist_frame,
@@ -8335,27 +9786,70 @@ static void build_main_window(GtkApplication *app)
         side_dock_register_frame(side_frames[i]);   /* GAP-99 */
     }
 
-    /* G22 incremental search bar — revealer above the status bar. */
+    /* G22 incremental search bar — revealer above the status bar.
+     * GAP-142: full macOS IncrementalSearchBar widget set — separator,
+     * Find: label, entry, ◀/▶, Match Case, status, ✕. */
     g_isearch_revealer = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(g_isearch_revealer),
                                      GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
     {
-        GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        npp_box_pack(GTK_BOX(outer),
+                     gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, 0);
+        GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
         gtk_container_set_border_width(GTK_CONTAINER(bar), 4);
         GtkWidget *lbl = gtk_label_new("Find:");
         g_isearch_entry = gtk_search_entry_new();
         gtk_widget_set_hexpand(g_isearch_entry, TRUE);
+        g_object_set(g_isearch_entry, "placeholder-text",
+                     "Type to search…", NULL);
         g_signal_connect(g_isearch_entry, "search-changed",
                          G_CALLBACK(on_isearch_changed), NULL);
         {
+            /* CAPTURE phase: GtkSearchEntry's inner GtkText consumes
+             * Return (activate) and Escape (stop-search) before a
+             * bubble-phase controller would ever see them. */
             GtkEventController *kc = gtk_event_controller_key_new();
+            gtk_event_controller_set_propagation_phase(kc,
+                GTK_PHASE_CAPTURE);
             g_signal_connect(kc, "key-pressed",
                              G_CALLBACK(on_isearch_keypress), NULL);
             gtk_widget_add_controller(g_isearch_entry, kc);
         }
+        GtkWidget *prev = gtk_button_new_with_label("◀");
+        GtkWidget *next = gtk_button_new_with_label("▶");
+        gtk_widget_set_tooltip_text(prev, "Find Previous (Shift+Enter)");
+        gtk_widget_set_tooltip_text(next, "Find Next (Enter)");
+        g_signal_connect(prev, "clicked", G_CALLBACK(on_isearch_prev), NULL);
+        g_signal_connect(next, "clicked", G_CALLBACK(on_isearch_next), NULL);
+        g_isearch_case = gtk_check_button_new_with_label("Match Case");
+        g_signal_connect(g_isearch_case, "toggled",
+                         G_CALLBACK(on_isearch_case_toggled), NULL);
+        g_isearch_status = gtk_label_new("");
+        gtk_widget_set_size_request(g_isearch_status, 80, -1);
+        gtk_label_set_xalign(GTK_LABEL(g_isearch_status), 0.0f);
+        GtkWidget *close = gtk_button_new_with_label("✕");
+        gtk_button_set_has_frame(GTK_BUTTON(close), FALSE);
+        gtk_widget_set_tooltip_text(close, "Close (Esc)");
+        g_signal_connect(close, "clicked",
+                         G_CALLBACK(on_isearch_close_clicked), NULL);
         npp_box_pack(GTK_BOX(bar), lbl, FALSE, 0);
         npp_box_pack(GTK_BOX(bar), g_isearch_entry, TRUE, 0);
-        gtk_container_add(GTK_CONTAINER(g_isearch_revealer), bar);
+        npp_box_pack(GTK_BOX(bar), prev, FALSE, 0);
+        npp_box_pack(GTK_BOX(bar), next, FALSE, 0);
+        npp_box_pack(GTK_BOX(bar), g_isearch_case, FALSE, 0);
+        npp_box_pack(GTK_BOX(bar), g_isearch_status, FALSE, 0);
+        npp_box_pack(GTK_BOX(bar), close, FALSE, 0);
+        npp_box_pack(GTK_BOX(outer), bar, FALSE, 0);
+        {
+            GtkEventController *bc = gtk_event_controller_key_new();
+            gtk_event_controller_set_propagation_phase(bc,
+                GTK_PHASE_CAPTURE);
+            g_signal_connect(bc, "key-pressed",
+                             G_CALLBACK(on_isearch_bar_escape), NULL);
+            gtk_widget_add_controller(outer, bc);
+        }
+        gtk_container_add(GTK_CONTAINER(g_isearch_revealer), outer);
     }
     gtk_revealer_set_reveal_child(GTK_REVEALER(g_isearch_revealer), FALSE);
 
@@ -8368,6 +9862,7 @@ static void build_main_window(GtkApplication *app)
         if (mbmodel) {
             GtkWidget *menubar = gtk_popover_menu_bar_new_from_model(mbmodel);
             g_menubar_widget = menubar;   /* #7 — for live retranslation */
+            g_menubar_hide_ref = menubar; /* GAP-154 — chrome hiding */
             npp_box_pack(GTK_BOX(vbox), menubar, FALSE, 0);
         }
         /* Tighten the menu-bar dropdowns 20%. GTK4's default is
@@ -8388,7 +9883,7 @@ static void build_main_window(GtkApplication *app)
     }
 
     if (toolbar)   npp_box_pack(GTK_BOX(vbox), toolbar, FALSE, 0);
-    npp_box_pack(GTK_BOX(vbox), hpaned1, TRUE, 0);
+    npp_box_pack(GTK_BOX(vbox), hpaned0, TRUE, 0);   /* GAP-123 */
     npp_box_pack(GTK_BOX(vbox), g_isearch_revealer, FALSE, 0);
     npp_box_pack(GTK_BOX(vbox), semantic_search_bar_new(), FALSE, 0);
     if (statusbar) npp_box_pack(GTK_BOX(vbox), statusbar, FALSE, 0);
@@ -8428,14 +9923,25 @@ static void build_main_window(GtkApplication *app)
     /* P3 — initial status bar visibility from pref. */
     if (statusbar && !g_prefs.show_status_bar)
         gtk_widget_hide(statusbar);
+    /* GAP-170 — initial toolbar visibility from Preferences ▸ Toolbar ▸
+     * Hide (macOS applies kPrefShowToolbar in buildToolbar). */
+    if (g_toolbar_widget && !g_prefs.show_toolbar)
+        gtk_widget_hide(g_toolbar_widget);
 
     /* P10 — apply persisted workspace roots. Reveal the panel if any
      * roots were loaded so the user can see their workspace immediately. */
     {
+        /* COPY the list first: workspace_add_folder now re-syncs the
+         * persisted roots on every change, which frees and replaces the
+         * array prefs_workspace_roots() returned — iterating it live
+         * dropped every root after the first (and read freed memory). */
         int n = 0;
         const char *const *roots = prefs_workspace_roots(&n);
+        gchar **copy = g_new0(gchar *, n + 1);
+        for (int i = 0; i < n; i++) copy[i] = g_strdup(roots[i]);
         for (int i = 0; i < n; i++)
-            workspace_add_folder(roots[i]);
+            workspace_add_folder(copy[i]);
+        g_strfreev(copy);
         /* With panel-state restore active (GAP-82) the remembered
          * layout owns visibility — auto-showing here would resurrect a
          * panel the user deliberately closed and pollute the saved
@@ -8479,6 +9985,14 @@ static void build_main_window(GtkApplication *app)
     panelstate_register("gitpanel",    gitpanel_frame,    FALSE);
     floating_set_layout_hook(panelstate_layout_changed);
     floating_set_dock_hook(side_host_dock_changed);   /* GAP-98 */
+    /* GAP-123 — enable the move-dock button on every side-host frame and
+     * replay each panel's persisted side BEFORE the open-state restore,
+     * so a left-docked panel opens straight into the left host. Frames
+     * are hidden box children at this point — the move is a plain
+     * reparent. */
+    panel_frame_set_move_hook(panel_move_dock_side);
+    for (size_t i = 0; i < G_N_ELEMENTS(side_frames); i++)
+        if (side_frames[i]) panel_apply_dock_side(side_frames[i]);
     /* Replay the saved open/popped panel layout (gated on the
      * "Remember panel visibility" pref inside). Panels are built,
      * hidden and registered by now; this also un-suspends state
@@ -8531,6 +10045,16 @@ static void build_main_window(GtkApplication *app)
         GtkDropTarget *dt = gtk_drop_target_new(GDK_TYPE_FILE_LIST,
                                                 GDK_ACTION_COPY);
         g_signal_connect(dt, "drop", G_CALLBACK(on_files_dropped), NULL);
+        /* GAP-164 (GH #1) — CAPTURE phase: GtkDropTarget claims
+         * GDK_DROP_START on the first target reached, and in the bubble
+         * phase that is the innermost widget — the vendored ScintillaGTK's
+         * string target, which then pasted the file's PATH. Running the
+         * window target in the capture pass makes file drops ours
+         * everywhere; text drags still fall through to Scintilla (the
+         * GType filter here is GdkFileList only). Belt-and-braces with
+         * the per-view "accept" veto in editor.c setup_sci. */
+        gtk_event_controller_set_propagation_phase(
+            GTK_EVENT_CONTROLLER(dt), GTK_PHASE_CAPTURE);
         gtk_widget_add_controller(GTK_WIDGET(g_window),
                                   GTK_EVENT_CONTROLLER(dt));
     }
@@ -8550,9 +10074,23 @@ static void build_main_window(GtkApplication *app)
 /* GtkApplication signal handlers                                      */
 /* ------------------------------------------------------------------ */
 
+static void router_open(GFile **files, int n_files, const char *token);
+/* The main window became (in)active: files opened from outside go to the
+ * instance whose window was active last (instance_router.h). */
+static void on_main_window_active(GObject *win, GParamSpec *ps, gpointer ud)
+{
+    (void)ps; (void)ud;
+    if (gtk_window_is_active(GTK_WINDOW(win))) instrouter_note_active();
+}
+
 static void on_startup(GtkApplication *app, gpointer ud)
 {
     (void)ud;
+    /* Only the owner of the application id gets plain launches through
+     * GApplication; every other instance is reached through the router. */
+    instrouter_start(!g_cli_multi_inst &&
+                     g_strcmp0(g_application_get_application_id(G_APPLICATION(app)), kAppId) == 0,
+                     router_open);
 
     /* Resolve effective dark/light appearance and apply it to GtkSettings
      * BEFORE any widget is constructed. This runs in the startup phase,
@@ -8560,50 +10098,22 @@ static void on_startup(GtkApplication *app, gpointer ud)
      * earlier (in main(), before g_application_run) the GtkSettings
      * singleton doesn't yet exist, so the value never reached the theme
      * subsystem and toolbar.c:is_dark_mode() read FALSE on every launch,
-     * causing icons to load from light/ even in Dark mode. */
-    {
-        GtkSettings *s = gtk_settings_get_default();
-        if (s) {
-            gboolean dark;
-            if (g_prefs.appearance == APPEAR_DARK) {
-                dark = TRUE;
-            } else if (g_prefs.appearance == APPEAR_LIGHT) {
-                dark = FALSE;
-            } else {
-                /* APPEAR_AUTO: probe the desktop color-scheme. */
-                dark = FALSE;
-                GSettingsSchemaSource *src =
-                    g_settings_schema_source_get_default();
-                if (src) {
-                    GSettingsSchema *schema = g_settings_schema_source_lookup(
-                        src, "org.gnome.desktop.interface", TRUE);
-                    if (schema) {
-                        if (g_settings_schema_has_key(schema, "color-scheme")) {
-                            GSettings *gs = g_settings_new(
-                                "org.gnome.desktop.interface");
-                            if (gs) {
-                                gchar *v = g_settings_get_string(gs, "color-scheme");
-                                if (v && strcmp(v, "prefer-dark") == 0)
-                                    dark = TRUE;
-                                g_free(v);
-                                g_object_unref(gs);
-                            }
-                        }
-                        g_settings_schema_unref(schema);
-                    }
-                }
-            }
-            g_object_set(s, "gtk-application-prefer-dark-theme", dark, NULL);
-        }
-    }
+     * causing icons to load from light/ even in Dark mode. The theme.c
+     * helper also swaps a "-dark"-suffixed desktop gtk-theme-name for its
+     * light sibling when the user forces Light — the prefer-dark flag
+     * alone cannot lighten Yaru-dark (its BASE css is dark), which left
+     * menu/status-bar text white on light chrome. */
+    theme_apply_gtk_settings(theme_resolve_is_dark(theme_mode_from_prefs()));
 
     /* Actions + accelerators. Recordable menu commands go through the
      * macro-recording wrapper (GAP-20). */
     g_action_map_add_action_entries(G_ACTION_MAP(app),
                                     wrap_recordable_entries(),
                                     G_N_ELEMENTS(kAppActions), NULL);
+    menu_state_hook_actions(G_ACTION_MAP(app));   /* GAP-150 */
     macro_set_changed_hook(rebuild_macro_menu);
     macro_push_accels();
+    shortcutmap_apply_plugin_accels();   /* stored <PluginCommands> keys */
 
     /* Grey out the macOS-parity items that have no Linux backend yet. */
     for (size_t i = 0; i < G_N_ELEMENTS(kStubActions); i++) {
@@ -8630,10 +10140,15 @@ static void on_startup(GtkApplication *app, gpointer ud)
     set_accel(app, "app.new",        "<Primary>n");
     set_accel(app, "app.open",       "<Primary>o");
     set_accel(app, "app.save",       "<Primary>s");
-    set_accel(app, "app.save-as",    "<Primary><Shift>s");
-    set_accel(app, "app.save-all",   "<Primary><Alt>s");
+    /* GAP-151c — Windows N++ layout: Save As = Ctrl+Alt+S,
+     * Save All = Ctrl+Shift+S (was reversed here). */
+    set_accel(app, "app.save-as",    "<Primary><Alt>s");
+    set_accel(app, "app.save-all",   "<Primary><Shift>s");
     set_accel(app, "app.close",      "<Primary>w");
-    set_accel(app, "app.quit",       "<Primary>q");
+    set_accel(app, "app.close-all",  "<Primary><Shift>w");
+    /* GAP-151 — Ctrl+Q belongs to Toggle Single Line Comment (Windows
+     * N++); it was double-bound to quit AND the comment toggle. Exit
+     * lives in the File menu; Alt+F4 closes via the WM. */
     set_accel(app, "app.undo",       "<Primary>z");
     set_accel(app, "app.redo",       "<Primary>y");
     set_accel(app, "app.cut",        "<Primary>x");
@@ -8674,8 +10189,9 @@ static void on_startup(GtkApplication *app, gpointer ud)
     }
     set_accel(app, "app.word-wrap",    "<Primary><Alt>w");
     set_accel(app, "app.fullscreen",   "F11");
-    set_accel(app, "app.tab-next",     "<Primary>Page_Down");
-    set_accel(app, "app.tab-prev",     "<Primary>Page_Up");
+    set_accel2(app, "app.tab-next", "<Primary>Page_Down", "<Primary>Tab");
+    set_accel2(app, "app.tab-prev", "<Primary>Page_Up",
+               "<Primary><Shift>Tab");
     set_accel(app, "app.print",        "<Primary>p");
     set_accel(app, "app.help-about",   "F1");
     /* G16 brace matching shortcuts (matches macOS Cmd+M / Cmd+Shift+M) */
@@ -8683,12 +10199,25 @@ static void on_startup(GtkApplication *app, gpointer ud)
     set_accel(app, "app.select-in-brackets",  "<Primary><Shift>m");
     /* G12 keyboard accelerators */
     set_accel(app, "app.line-duplicate",       "<Primary>d");
-    set_accel(app, "app.line-delete",          "<Primary><Shift>k");
+    /* Windows N++ SCI_LINEDELETE = Ctrl+Shift+L; Ctrl+Shift+K goes to
+     * Single Line Uncomment below. */
+    set_accel(app, "app.line-delete",          "<Primary><Shift>l");
     set_accel(app, "app.line-move-up",         "<Primary><Shift>Up");
     set_accel(app, "app.line-move-down",       "<Primary><Shift>Down");
     set_accel(app, "app.indent",               "<Primary>bracketright");
     set_accel(app, "app.unindent",             "<Primary>bracketleft");
     set_accel(app, "app.toggle-line-comment",  "<Primary>q");
+    /* GAP-151b — Windows N++ comment family + selection/hint/tab-move
+     * accels that had menu items but no keys. */
+    set_accel(app, "app.comment-line-add",     "<Primary>k");
+    set_accel(app, "app.comment-line-remove",  "<Primary><Shift>k");
+    set_accel(app, "app.block-comment-add",    "<Primary><Shift>q");
+    set_accel(app, "app.begin-end-select",     "<Primary><Shift>b");
+    set_accel(app, "app.begin-end-select-column", "<Alt><Shift>b");
+    set_accel(app, "app.ac-hint-prev",         "<Alt>Up");
+    set_accel(app, "app.ac-hint-next",         "<Alt>Down");
+    set_accel(app, "app.tab-move-forward",     "<Primary><Shift>Page_Down");
+    set_accel(app, "app.tab-move-backward",    "<Primary><Shift>Page_Up");
     set_accel(app, "app.column-mode",          "<Primary><Alt>c");
     /* G13 + G15 + G22 keys */
     /* Q4 — bookmark accels match macOS Notepad++:
@@ -8733,10 +10262,20 @@ static void on_startup(GtkApplication *app, gpointer ud)
     set_accel(app, "app.search-result-prev",   "<Shift>F4");
     /* F12 — Post-It Mode toggle. */
     set_accel(app, "app.post-it",              "F12");
+    /* Shift+F11 — Distraction Free toggle (no macOS accel to copy: the
+     * macOS system menubar hover-reveals in fullscreen, so the menu
+     * stays reachable there; our in-window menubar is hidden in this
+     * mode, so an accel is the escape hatch). */
+    set_accel(app, "app.distraction-free",     "<Shift>F11");
     /* Q-align Run menu canned helpers (macOS Alt+F1/F3/F6). */
     set_accel(app, "app.get-php-help",         "<Alt>F1");
     set_accel(app, "app.wikipedia-search",     "<Alt>F3");
     set_accel(app, "app.open-in-new-instance", "<Alt>F6");
+    set_accel(app, "app.new-window",           "<Primary><Shift>n");
+    /* GAP-167 — user overrides from shortcuts.xml <InternalCommands> win
+     * over the defaults above (they were pushed live by the mapper but
+     * never replayed at launch). */
+    shortcutmap_apply_main_accels();
 
     /* Menu bar — keep the English model (g_menu_english) for the context-
      * menu index and for live retranslation; the app menubar itself uses a
@@ -8787,11 +10326,12 @@ static void on_activate(GtkApplication *app, gpointer ud)
         /* P3 — restore previous session only when the pref allows it.
          * session_restore() already silently skips missing files; the
          * keep_absent_session pref is honored inside session.c. */
-        if (g_prefs.remember_session && !g_cli_nosession)
+        if (session_persistence_enabled())
             session_restore();
         cli_apply_window_flags();                    /* GAP-109 */
     }
     gtk_window_present(GTK_WINDOW(g_window));
+    main_menu_state_sync();   /* GAP-150 — initial checkmarks/enables */
     g_idle_add(focus_editor_idle, NULL);
     g_idle_add(cli_post_open_idle, NULL);            /* GAP-109 */
     g_timeout_add(2500, startup_update_check, NULL);
@@ -8859,7 +10399,7 @@ static void cli_open_folder(const char *dir)
         if (r != GTK_RESPONSE_OK) { g_ptr_array_free(files, TRUE); return; }
     }
     for (guint i = 0; i < files->len; i++)
-        editor_open_path_guarded(g_ptr_array_index(files, i));
+        editor_open_path(g_ptr_array_index(files, i));
     g_ptr_array_free(files, TRUE);
 }
 
@@ -8888,7 +10428,20 @@ static void on_open(GtkApplication *app, GFile **files, gint n_files,
     (void)hint; (void)ud;
     if (g_getenv("NPP_CLI_DEBUG"))
         g_message("cli: on_open n=%d", n_files);
+    const gboolean first_launch = (g_window == NULL);
     if (!g_window) build_main_window(app);
+    if (first_launch) {
+        plugin_refresh_handles();
+        /* GAP-176 (macOS AppDelegate: _pendingFilePaths are drained AFTER
+         * restoreLastSession; Windows N++ does the same) — a launch WITH
+         * file arguments restores the remembered session first and opens
+         * the files into it. Only on_activate did this before, so
+         * `nextpad++ file` silently dropped the session. Not when the
+         * argument itself names a session (-openSession) and never for a
+         * forwarded open into an already-running instance. */
+        if (!g_cli_open_session && session_persistence_enabled())
+            session_restore();
+    }
     cli_apply_window_flags();                        /* GAP-109 */
     for (gint i = 0; i < n_files; i++) {
         const char *path = g_file_peek_path(files[i]);
@@ -8909,7 +10462,7 @@ static void on_open(GtkApplication *app, GFile **files, gint n_files,
             }
             continue;
         }
-        editor_open_path_guarded(path);             /* G17 size guard */
+        editor_open_path(path);   /* guard lives in editor_open_path */
     }
     /* G3.14: apply parsed CLI flags to whichever file is now active. */
     apply_cli_flags_to_current();
@@ -8923,12 +10476,29 @@ static void on_open(GtkApplication *app, GFile **files, gint n_files,
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
+/* Files handed over by another launch (instance_router.c): open them like
+ * a GApplication "open", bringing the window to the front with the
+ * launch's activation token. */
+static void router_open(GFile **files, int n_files, const char *token)
+{
+    if (g_window && token && *token)
+        gtk_window_set_startup_id(GTK_WINDOW(g_window), token);
+    on_open(g_app, files, n_files, "", NULL);
+}
+
 int main(int argc, char **argv)
 {
     /* GAP-62 — flags must parse FIRST: -settingsDir redirects every path
      * below, -nosession/-noPlugin gate the loaders, --help exits. */
     g_cli_start_us = g_get_monotonic_time();   /* GAP-109 -loadingTime */
+    const int argc_given = argc;
     argc = parse_cli_flags(argc, argv);
+    /* A plain launch with files goes to the instance used last, if that is
+     * a -multiInst one (option flags only apply to a new instance, so a
+     * launch carrying any keeps the usual route). */
+    if (!g_cli_multi_inst && argc == argc_given && argc > 1 &&
+        instrouter_forward(argc - 1, argv + 1))
+        return 0;
     if (g_cli_nosession) session_set_disabled(TRUE);
 
     /* Load styles, lexers, prefs, localisation, recent files before any
@@ -8993,6 +10563,13 @@ int main(int argc, char **argv)
     g_signal_connect(g_app, "activate", G_CALLBACK(on_activate), NULL);
     g_signal_connect(g_app, "open",     G_CALLBACK(on_open),     NULL);
     int status = g_application_run(G_APPLICATION(g_app), argc, argv);
+    instrouter_stop();
     g_object_unref(g_app);
+    /* GAP-157d — dlclose every plugin so their destructors finally run
+     * (macOS unloads right after NPPN_SHUTDOWN; here it must wait until
+     * GTK teardown is over — plugin panel widgets carry signal closures
+     * pointing into the .so, and unloading before the windows died
+     * would leave GTK calling into unmapped code). */
+    plugin_unload_all();
     return status;
 }

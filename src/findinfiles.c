@@ -1,5 +1,7 @@
 /* findinfiles.c — Find in Files dialog for the GTK3 Linux port. */
 #include "findinfiles.h"
+#include "findreplace.h"   /* findreplace_expand_extended (GAP-122) */
+#include <glib/gstdio.h>  /* g_stat — preserve file mode on replace */
 #include "gtk_compat.h"
 #include "searchresults.h"
 #include "editor.h"
@@ -31,12 +33,19 @@ static GtkWidget    *s_parent_win   = NULL;
 /* ------------------------------------------------------------------ */
 /* Hit and result types                                                */
 /* ------------------------------------------------------------------ */
-typedef struct { char *filepath; int line; char *text; } FifHit;
+typedef struct { char *filepath; int line; char *text;
+                 int match_start; int match_len; /* GAP-143: byte offsets in text, -1 none */
+} FifHit;
 
 typedef struct {
     GPtrArray *hits;
     int        file_count;
+    int        files_scanned;     /* GAP-143: every candidate read */
+    int        mode;              /* GAP-143: header [Mode: …] suffix */
+    gboolean   match_case, whole_word;
     char      *needle;
+    FifSearchDone done;       /* GAP-136: optional completion status cb */
+    gpointer      done_user;
 } FifResult;
 
 static void fif_hit_free(gpointer p)
@@ -54,7 +63,9 @@ static gboolean name_matches_filter(const char *name, const char *filter)
 {
     if (!filter || !*filter || strcmp(filter, "*") == 0 || strcmp(filter, "*.*") == 0)
         return TRUE;
-    gchar **parts = g_strsplit(filter, ";", -1);
+    /* GAP-163f — accept every separator the two ports emit: Windows
+     * ';', macOS ", " (comma+space), and bare spaces. */
+    gchar **parts = g_strsplit_set(filter, "; ,", -1);
     gboolean ok = FALSE;
     for (int i = 0; parts[i] && !ok; i++) {
         gchar *p = g_strstrip(parts[i]);
@@ -78,9 +89,101 @@ typedef struct {
     gboolean  match_case;
     gboolean  whole_word;
     gboolean  subdirs;
+    gboolean  hidden;      /* GAP-141: search dot-files / dot-dirs */
+    gboolean  dot_nl;      /* GAP-141: regex `.` matches newline */
+    int       mode;        /* 0=Normal 1=Extended 2=Regex (GAP-122) */
+    FifProgress progress;          /* GAP-141: optional, main thread */
+    gpointer    progress_user;
+    gint64      last_progress_us;  /* worker-side throttle stamp */
+    GPtrArray *paths;      /* GAP-136: explicit file list (owned; char*).
+                              Non-NULL → iterate it instead of walking
+                              `directory` (which is then unused). */
+    FifSearchDone on_search_done;   /* GAP-136: optional, main thread */
+    gpointer      on_search_done_user;
     GPtrArray *hits;       /* output: array of FifHit* */
     int        file_count; /* output */
+    int        files_scanned; /* output (GAP-143) — every file read */
+    /* ── Replace in Files (GAP-122) ── */
+    char      *replacement;        /* NULL = search job */
+    int        total_replacements; /* only replacements that reached disk */
+    int        changed_files;      /* files actually written */
+    GPtrArray *write_failures;     /* char*: "path: error" */
+    FifReplaceDone on_done;        /* main-thread completion */
+    gpointer   on_done_user;
 } FifJob;
+
+/* Build the search regex honouring the Normal/Extended/Regex mode.
+ * (Previously the mode was accepted by findinfiles_run and then DROPPED —
+ * the needle was always regex-escaped, so the Regex and Extended radios
+ * silently did nothing for Find in Files. Fixed as part of GAP-122; both
+ * search and replace now share this.)
+ * Whole-word wraps \b only for non-regex modes, as in Windows N++.
+ * MULTILINE keeps ^/$ line-anchored for regex replace on whole files. */
+static GRegex *fif_build_regex(FifJob *job, GError **err)
+{
+    GRegexCompileFlags cflags =
+        (job->match_case ? 0 : G_REGEX_CASELESS) | G_REGEX_MULTILINE;
+    /* GAP-141 — ". matches newline" (regex mode only). Inert for the
+     * line-based search scan, meaningful for whole-file replace. */
+    if (job->mode == 2 && job->dot_nl) cflags |= G_REGEX_DOTALL;
+    gchar *pattern = NULL;
+    if (job->mode == 2) {                       /* Regex — raw pattern */
+        pattern = g_strdup(job->needle);
+    } else {
+        char *expanded = (job->mode == 1)
+            ? findreplace_expand_extended(job->needle)
+            : (char *)job->needle;
+        gchar *escaped = g_regex_escape_string(expanded, -1);
+        pattern = job->whole_word
+                  ? g_strdup_printf("\\b%s\\b", escaped)
+                  : g_strdup(escaped);
+        g_free(escaped);
+        if (expanded != job->needle) free(expanded);
+    }
+    if (job->mode == 2 && job->whole_word) {
+        gchar *wrapped = g_strdup_printf("\\b(?:%s)\\b", pattern);
+        g_free(pattern); pattern = wrapped;
+    }
+    GRegex *rx = g_regex_new(pattern, cflags, 0, err);
+    g_free(pattern);
+    return rx;
+}
+
+/* GAP-141 — marshal a per-file progress tick to the main thread
+ * (macOS _findInFiles progressBlock: "Searching… N hit(s) — file").
+ * Throttled worker-side to ~12 posts/s; macOS posts per file, but an
+ * unthrottled g_idle_add per file floods the GTK main loop on big
+ * trees. The completion status is always exact. */
+typedef struct {
+    char       *basename;
+    int         hits;
+    FifProgress cb;
+    gpointer    user;
+} FifProgressMsg;
+
+static gboolean progress_idle(gpointer data)
+{
+    FifProgressMsg *m = data;
+    m->cb(m->basename, m->hits, m->user);
+    g_free(m->basename);
+    g_free(m);
+    return G_SOURCE_REMOVE;
+}
+
+static void maybe_post_progress(FifJob *job, const char *filepath)
+{
+    if (!job->progress) return;
+    gint64 now = g_get_monotonic_time();
+    if (job->last_progress_us && now - job->last_progress_us < 80000)
+        return;
+    job->last_progress_us = now;
+    FifProgressMsg *m = g_new0(FifProgressMsg, 1);
+    m->basename = g_path_get_basename(filepath);
+    m->hits     = (int)job->hits->len;
+    m->cb       = job->progress;
+    m->user     = job->progress_user;
+    g_idle_add(progress_idle, m);
+}
 
 static void search_file(const char *filepath, FifJob *job, GRegex *regex)
 {
@@ -92,6 +195,7 @@ static void search_file(const char *filepath, FifJob *job, GRegex *regex)
     gchar **lines = g_strsplit(contents, "\n", -1);
     g_free(contents);
 
+    job->files_scanned++;   /* GAP-143: "of N searched" header */
     gboolean any = FALSE;
     for (int i = 0; lines[i]; i++) {
         /* strip trailing \r for CRLF files */
@@ -99,19 +203,41 @@ static void search_file(const char *filepath, FifJob *job, GRegex *regex)
         if (ll > 0 && lines[i][ll - 1] == '\r')
             lines[i][ll - 1] = '\0';
 
-        if (g_regex_match(regex, lines[i], 0, NULL)) {
+        GMatchInfo *mi = NULL;
+        if (g_regex_match(regex, lines[i], 0, &mi)) {
+            /* GAP-143: first match's byte span, shifted for the strip. */
+            gint ms = -1, me = -1;
+            g_match_info_fetch_pos(mi, 0, &ms, &me);
             FifHit *h   = g_new(FifHit, 1);
             h->filepath = g_strdup(filepath);
             h->line     = i + 1;
-            h->text     = g_strdup(g_strstrip(lines[i]));
+            char *stripped = g_strstrip(lines[i]);
+            long lead = stripped - lines[i];
+            h->text = g_strdup(stripped);
+            if (ms >= 0 && me > ms) {
+                long len = (long)strlen(h->text);
+                long a = ms - lead, b = me - lead;
+                if (a < 0) a = 0;
+                if (b > len) b = len;
+                h->match_start = (a < len && b > a) ? (int)a : -1;
+                h->match_len   = (a < len && b > a) ? (int)(b - a) : 0;
+            } else {
+                h->match_start = -1;
+                h->match_len   = 0;
+            }
             g_ptr_array_add(job->hits, h);
             any = TRUE;
         }
+        g_match_info_free(mi);
     }
     g_strfreev(lines);
     if (any) job->file_count++;
+    maybe_post_progress(job, filepath);   /* GAP-141 */
 }
 
+/* GAP-141 — hidden-entry policy matches macOS SearchEngine.mm:822-830:
+ * unless "In hidden folders" is on, BOTH dot-directories and dot-files
+ * are skipped (previously dot-files were searched unconditionally). */
 static void search_dir(const char *dirpath, FifJob *job, GRegex *regex)
 {
     GDir *dir = g_dir_open(dirpath, 0, NULL);
@@ -119,9 +245,10 @@ static void search_dir(const char *dirpath, FifJob *job, GRegex *regex)
 
     const gchar *name;
     while ((name = g_dir_read_name(dir))) {
+        if (!job->hidden && name[0] == '.') continue;
         gchar *full = g_build_filename(dirpath, name, NULL);
         if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
-            if (job->subdirs && name[0] != '.')
+            if (job->subdirs)
                 search_dir(full, job, regex);
         } else if (name_matches_filter(name, job->filter)) {
             search_file(full, job, regex);
@@ -133,23 +260,182 @@ static void search_dir(const char *dirpath, FifJob *job, GRegex *regex)
 
 static gboolean post_results(gpointer data);
 
+/* ────────────────────────────────────────────────────────────────────
+ * GAP-122 — Replace in Files engine
+ * ──────────────────────────────────────────────────────────────────── */
+typedef struct {
+    const char *replacement;
+    gboolean    literal;   /* Normal/Extended: append verbatim */
+    int         count;
+} FifReplEval;
+
+/* g_regex_replace_eval callback: count every match and append either the
+ * literal replacement or the backreference-expanded one (regex mode —
+ * GLib expands \1 / \g<1> via g_match_info_expand_references, the same
+ * syntax N++ uses). */
+static gboolean fif_repl_eval(const GMatchInfo *mi, GString *out, gpointer d)
+{
+    FifReplEval *ev = d;
+    ev->count++;
+    if (ev->literal) {
+        g_string_append(out, ev->replacement);
+    } else {
+        GError *err = NULL;
+        char *x = g_match_info_expand_references(mi, ev->replacement, &err);
+        if (x) { g_string_append(out, x); g_free(x); }
+        else if (err) g_error_free(err);
+    }
+    return FALSE;
+}
+
+static void replace_file(const char *filepath, FifJob *job, GRegex *regex)
+{
+    gchar *contents = NULL;
+    gsize  length   = 0;
+    /* Unreadable → skip, mirroring the search side (macOS: `continue`). */
+    if (!g_file_get_contents(filepath, &contents, &length, NULL))
+        return;
+
+    /* Binary / non-UTF-8 → skip SILENTLY, not as a failure. GRegex refuses
+     * invalid UTF-8 ("isolated byte with 0x80 bit set"), and reporting that
+     * as a write failure floods the summary with every PNG/binary in the
+     * tree (observed live). macOS gets this for free: stringWithContents-
+     * OfFile:NSUTF8StringEncoding returns nil and the loop does `continue`.
+     * A default "*.*" filter makes this the common case, not a corner. */
+    if (!g_utf8_validate(contents, (gssize)length, NULL)) {
+        g_free(contents);
+        return;
+    }
+
+    FifReplEval ev = { job->replacement, job->mode != 2, 0 };
+    GError *err = NULL;
+    char *replaced = g_regex_replace_eval(regex, contents, (gssize)length, 0,
+                                          0, fif_repl_eval, &ev, &err);
+    if (!replaced) {
+        if (err) {
+            g_ptr_array_add(job->write_failures,
+                g_strdup_printf("%s: %s", filepath, err->message));
+            g_error_free(err);
+        }
+        g_free(contents);
+        return;
+    }
+
+    /* e033363 — skip writes when the replacement is a textual no-op
+     * ("foo"->"foo", regex (foo)->\1): no mtime bump (timestamp build
+     * systems, spurious file-changed prompts), and the file reports 0
+     * replacements, matching what actually reached disk. */
+    size_t new_len = strlen(replaced);
+    if (ev.count > 0 &&
+        !(new_len == length && memcmp(replaced, contents, length) == 0)) {
+        GError *werr = NULL;
+        /* Atomic write-temp + rename (as macOS writeToFile:atomically:YES),
+         * but the mode MUST be carried over explicitly: the rename installs
+         * a brand-new inode, so a plain g_file_set_contents() would reset
+         * permissions to 0666&~umask — verified to turn a 755 shell script
+         * into 664, silently making it non-executable. That matters far
+         * more on Linux than on macOS, so we preserve the original mode
+         * (g_file_set_contents_full, glib >= 2.66; Jammy has 2.72).
+         * Counts are credited only on a successful write. */
+        GStatBuf st;
+        int fmode = (g_stat(filepath, &st) == 0) ? (int)(st.st_mode & 07777)
+                                                 : 0644;
+        if (g_file_set_contents_full(filepath, replaced, (gssize)new_len,
+                                     G_FILE_SET_CONTENTS_CONSISTENT,
+                                     fmode, &werr)) {
+            job->total_replacements += ev.count;
+            job->changed_files++;
+        } else {
+            g_ptr_array_add(job->write_failures,
+                g_strdup_printf("%s: %s", filepath,
+                                werr ? werr->message : "unknown write error"));
+            if (werr) g_error_free(werr);
+        }
+    }
+    g_free(replaced);
+    g_free(contents);
+}
+
+/* GAP-136 — explicit-list traversal shared by search and replace (the
+ * macOS findInFilePaths shape). The filter applies per basename exactly
+ * like the directory walk; beyond that, files the user listed in a
+ * project are taken as-is — no hidden-file skip, an explicitly added
+ * dotfile is intentional. Vanished files are skipped silently (macOS:
+ * unreadable → continue). */
+static void walk_paths(FifJob *job, GRegex *regex,
+                       void (*per_file)(const char *, FifJob *, GRegex *))
+{
+    for (guint i = 0; i < job->paths->len; i++) {
+        const char *p = g_ptr_array_index(job->paths, i);
+        if (!p || !g_file_test(p, G_FILE_TEST_IS_REGULAR)) continue;
+        gchar *base = g_path_get_basename(p);
+        gboolean pass = name_matches_filter(base, job->filter);
+        g_free(base);
+        if (pass) per_file(p, job, regex);
+    }
+}
+
+static void replace_dir(const char *dirpath, FifJob *job, GRegex *regex)
+{
+    GDir *dir = g_dir_open(dirpath, 0, NULL);
+    if (!dir) return;
+    const gchar *name;
+    while ((name = g_dir_read_name(dir))) {
+        if (!job->hidden && name[0] == '.') continue;   /* GAP-141 */
+        gchar *full = g_build_filename(dirpath, name, NULL);
+        if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
+            if (job->subdirs)
+                replace_dir(full, job, regex);
+        } else if (name_matches_filter(name, job->filter)) {
+            replace_file(full, job, regex);
+        }
+        g_free(full);
+    }
+    g_dir_close(dir);
+}
+
+static gboolean replace_done_idle(gpointer data)
+{
+    FifJob *job = data;
+    if (job->on_done)
+        job->on_done(job->total_replacements, job->changed_files,
+                     job->write_failures, job->on_done_user);
+    g_ptr_array_free(job->write_failures, TRUE);
+    if (job->paths) g_ptr_array_free(job->paths, TRUE);
+    g_free(job->needle); g_free(job->replacement);
+    g_free(job->directory); g_free(job->filter);
+    g_free(job);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer replace_thread(gpointer data)
+{
+    FifJob *job = data;
+    GError *err = NULL;
+    GRegex *regex = fif_build_regex(job, &err);
+    if (regex) {
+        if (job->paths) walk_paths(job, regex, replace_file);   /* GAP-136 */
+        else            replace_dir(job->directory, job, regex);
+        g_regex_unref(regex);
+    } else if (err) {
+        g_ptr_array_add(job->write_failures,
+            g_strdup_printf("pattern: %s", err->message));
+        g_error_free(err);
+    }
+    g_idle_add(replace_done_idle, job);
+    return NULL;
+}
+
 static gpointer search_thread(gpointer data)
 {
     FifJob *job = data;
 
-    GRegexCompileFlags cflags = job->match_case ? 0 : G_REGEX_CASELESS;
-    gchar *escaped = g_regex_escape_string(job->needle, -1);
-    gchar *pattern = job->whole_word
-                     ? g_strdup_printf("\\b%s\\b", escaped)
-                     : g_strdup(escaped);
-    g_free(escaped);
-
     GError *err   = NULL;
-    GRegex *regex = g_regex_new(pattern, cflags, 0, &err);
-    g_free(pattern);
+    GRegex *regex = fif_build_regex(job, &err);
 
     if (regex) {
-        search_dir(job->directory, job, regex);
+        if (job->paths) walk_paths(job, regex, search_file);    /* GAP-136 */
+        else            search_dir(job->directory, job, regex);
         g_regex_unref(regex);
     } else if (err) {
         g_error_free(err);
@@ -158,8 +444,15 @@ static gpointer search_thread(gpointer data)
     FifResult *res  = g_new(FifResult, 1);
     res->hits       = job->hits;
     res->file_count = job->file_count;
+    res->files_scanned = job->files_scanned;      /* GAP-143 */
+    res->mode          = job->mode;
+    res->match_case    = job->match_case;
+    res->whole_word    = job->whole_word;
     res->needle     = g_strdup(job->needle); /* copy before freeing job */
+    res->done       = job->on_search_done;
+    res->done_user  = job->on_search_done_user;
 
+    if (job->paths) g_ptr_array_free(job->paths, TRUE);
     g_free(job->needle);
     g_free(job->directory);
     g_free(job->filter);
@@ -191,8 +484,10 @@ static gboolean post_results(gpointer data)
             gtk_label_set_text(GTK_LABEL(s_status_lbl), "No matches found.");
         /* Still emit an empty header so the Search Results panel shows
          * what was searched. */
-        searchresults_begin(res->needle);
-        searchresults_end(0, res->file_count);
+        searchresults_begin(res->needle, res->mode,
+                            res->match_case, res->whole_word);
+        searchresults_end(0, res->file_count, res->files_scanned);
+        if (res->done) res->done(0, 0, res->done_user);   /* GAP-136 */
         g_ptr_array_unref(res->hits);
         g_free(res->needle);
         g_free(res);
@@ -254,17 +549,20 @@ static gboolean post_results(gpointer data)
         gtk_tree_view_expand_all(GTK_TREE_VIEW(s_tree_view));
 
     /* Feed the same results into the dockable Search Results panel */
-    searchresults_begin(res->needle);
+    searchresults_begin(res->needle, res->mode,
+                        res->match_case, res->whole_word);
     for (guint fi = 0; fi < files->len; fi++) {
         const char *fp    = files->pdata[fi];
         GPtrArray  *fhits = g_hash_table_lookup(by_file, fp);
         searchresults_add_file(fp, (int)fhits->len);
         for (guint hi = 0; hi < fhits->len; hi++) {
             FifHit *h = fhits->pdata[hi];
-            searchresults_add_hit(fp, h->line, h->text);
+            searchresults_add_hit(fp, h->line, h->text,
+                                  h->match_start, h->match_len);
         }
     }
-    searchresults_end((int)res->hits->len, res->file_count);
+    searchresults_end((int)res->hits->len, res->file_count,
+                      res->files_scanned);
 
     /* Free grouping structures */
     for (guint fi = 0; fi < files->len; fi++)
@@ -279,6 +577,9 @@ static gboolean post_results(gpointer data)
                  res->file_count, res->file_count == 1 ? "" : "s");
         gtk_label_set_text(GTK_LABEL(s_status_lbl), status);
     }
+
+    if (res->done)                                        /* GAP-136 */
+        res->done((int)res->hits->len, res->file_count, res->done_user);
 
     g_ptr_array_unref(res->hits);
     g_free(res->needle);
@@ -502,9 +803,11 @@ void findinfiles_show(GtkWidget *parent, const char *find_text)
 
 void findinfiles_run(const char *needle, const char *directory,
                      const char *filter, gboolean match_case,
-                     gboolean whole_word, int mode, gboolean subdirs)
+                     gboolean whole_word, int mode, gboolean dot_nl,
+                     gboolean subdirs, gboolean hidden,
+                     FifProgress progress, gpointer progress_user,
+                     FifSearchDone done, gpointer done_user)
 {
-    (void)mode;   /* Regex flag honoured via build_flags inside worker */
     if (!needle || !*needle || !directory || !*directory) return;
 
     FifJob *job      = g_new0(FifJob, 1);
@@ -514,7 +817,107 @@ void findinfiles_run(const char *needle, const char *directory,
     job->match_case  = match_case;
     job->whole_word  = whole_word;
     job->subdirs     = subdirs;
+    job->hidden      = hidden;                    /* GAP-141 */
+    job->dot_nl      = dot_nl;                    /* GAP-141 */
+    job->mode        = mode;   /* was silently dropped pre-GAP-122 */
+    job->progress        = progress;              /* GAP-141 */
+    job->progress_user   = progress_user;
+    job->on_search_done      = done;              /* GAP-141 */
+    job->on_search_done_user = done_user;
     job->hits        = g_ptr_array_new_with_free_func(fif_hit_free);
     job->file_count  = 0;
     g_thread_new("fif-search", search_thread, job);
+}
+
+/* GAP-136 — Find in Projects: same worker over an explicit file list. */
+void findinfiles_run_paths(const char *needle, GPtrArray *paths,
+                           const char *filter, gboolean match_case,
+                           gboolean whole_word, int mode, gboolean dot_nl,
+                           FifSearchDone done, gpointer user)
+{
+    if (!needle || !*needle || !paths) {
+        if (paths) g_ptr_array_free(paths, TRUE);
+        return;
+    }
+    FifJob *job      = g_new0(FifJob, 1);
+    job->needle      = g_strdup(needle);
+    job->paths       = paths;                  /* ownership transferred */
+    job->filter      = g_strdup((filter && *filter) ? filter : "*.*");
+    job->match_case  = match_case;
+    job->whole_word  = whole_word;
+    job->mode        = mode;
+    job->dot_nl      = dot_nl;                    /* GAP-141 */
+    job->on_search_done      = done;
+    job->on_search_done_user = user;
+    job->hits        = g_ptr_array_new_with_free_func(fif_hit_free);
+    job->file_count  = 0;
+    g_thread_new("fip-search", search_thread, job);
+}
+
+void findinfiles_replace_run(const char *needle, const char *replacement,
+                             const char *directory, const char *filter,
+                             gboolean match_case, gboolean whole_word,
+                             int mode, gboolean dot_nl,
+                             gboolean subdirs, gboolean hidden,
+                             FifReplaceDone done, gpointer user)
+{
+    if (!needle || !*needle || !directory || !*directory) return;
+
+    FifJob *job      = g_new0(FifJob, 1);
+    job->needle      = g_strdup(needle);
+    job->replacement = g_strdup(replacement ? replacement : "");
+    job->directory   = g_strdup(directory);
+    job->filter      = g_strdup((filter && *filter) ? filter : "*.*");
+    job->match_case  = match_case;
+    job->whole_word  = whole_word;
+    job->subdirs     = subdirs;
+    job->hidden      = hidden;                    /* GAP-141 */
+    job->dot_nl      = dot_nl;                    /* GAP-141 */
+    job->mode        = mode;
+    job->write_failures = g_ptr_array_new_with_free_func(g_free);
+    job->on_done     = done;
+    job->on_done_user = user;
+    /* Extended mode expands escapes in the REPLACEMENT too (\n, \t…) —
+     * same as this app's in-buffer Replace and macOS. */
+    if (mode == 1) {
+        char *r = findreplace_expand_extended(job->replacement);
+        g_free(job->replacement);
+        job->replacement = g_strdup(r);
+        free(r);
+    }
+    g_thread_new("fif-replace", replace_thread, job);
+}
+
+/* GAP-136 — Replace in Projects: same one-shot engine (atomic writes,
+ * no-op skip, mode preservation, capped failures) over the file list. */
+void findinfiles_replace_run_paths(const char *needle,
+                                   const char *replacement,
+                                   GPtrArray *paths, const char *filter,
+                                   gboolean match_case, gboolean whole_word,
+                                   int mode, gboolean dot_nl,
+                                   FifReplaceDone done, gpointer user)
+{
+    if (!needle || !*needle || !paths) {
+        if (paths) g_ptr_array_free(paths, TRUE);
+        return;
+    }
+    FifJob *job      = g_new0(FifJob, 1);
+    job->needle      = g_strdup(needle);
+    job->replacement = g_strdup(replacement ? replacement : "");
+    job->paths       = paths;                  /* ownership transferred */
+    job->filter      = g_strdup((filter && *filter) ? filter : "*.*");
+    job->match_case  = match_case;
+    job->whole_word  = whole_word;
+    job->mode        = mode;
+    job->dot_nl      = dot_nl;                    /* GAP-141 */
+    job->write_failures = g_ptr_array_new_with_free_func(g_free);
+    job->on_done     = done;
+    job->on_done_user = user;
+    if (mode == 1) {
+        char *r = findreplace_expand_extended(job->replacement);
+        g_free(job->replacement);
+        job->replacement = g_strdup(r);
+        free(r);
+    }
+    g_thread_new("fip-replace", replace_thread, job);
 }

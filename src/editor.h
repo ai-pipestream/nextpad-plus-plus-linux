@@ -36,6 +36,14 @@ typedef struct {
     GFileMonitor *file_monitor;       /* watches filepath for external changes */
     gboolean      ignore_next_change; /* suppress the event caused by our own save */
     gboolean      monitoring;         /* tail-f auto-reload on every external change */
+    gboolean      external_change_pending; /* GAP-120 — external change seen
+                                       * while the app was inactive or the
+                                       * tab hidden; prompt deferred until
+                                       * both hold (macOS 4f8f134 #281). */
+    gboolean      external_change_muted;   /* GAP-129 — user answered "Keep
+                                       * current" with unsaved edits; stop
+                                       * re-asking until they are saved or
+                                       * discarded (macOS ee43ced #296). */
     int           color_tag;          /* 0 = none, 1..5 = Red/Orange/Yellow/Green/Blue.
                                        * Matches macOS DocumentListPanel color column
                                        * used to visually flag related docs. */
@@ -69,6 +77,19 @@ GtkWidget *editor_make_tab_controls(void);
 void       editor_new_doc(void);
 gboolean   editor_open_dialog(void);               /* shows GTK open dialog */
 gboolean   editor_open_path(const char *path);     /* open a specific file   */
+void       editor_update_window_title(void);       /* GAP-152 — title live-apply */
+/* GAP-153 — RTL text direction (portable macOS halves: key mirrors +
+ * forced wrap; flag tracked per widget — the GTK backend ignores
+ * SETBIDIRECTIONAL and GETBIDIRECTIONAL always reads 0). */
+void       editor_set_text_direction(GtkWidget *sci, gboolean rtl);
+gboolean   editor_text_direction_rtl(GtkWidget *sci);
+/* GAP-154 — Post-It/Distraction-Free chrome: hide the tab bar or
+ * restore it to its pref/tabstrip-driven state. */
+void       editor_set_tab_bar_hidden_override(gboolean hide);
+/* GAP-155 — Hide Lines with boundary markers + per-block margin-click
+ * unhide (macOS hideLinesInSelection/_unhideMarkerAtLine). */
+void       editor_hide_lines_selection(GtkWidget *sci);
+gboolean   editor_unhide_at_line(GtkWidget *sci, int line);
 
 /* GAP-37 — clickable links: re-mark the visible range of one editor /
  * full-clear + re-mark every editor after a pref change. */
@@ -82,6 +103,14 @@ void       editor_move_current_tab(int dir);
 void       editor_set_show_all_chars(gboolean on);
 void       editor_set_show_whitespace(gboolean on);
 void       editor_set_show_eol(gboolean on);
+/* GAP-165 — session-wide, persisted View toggles (macOS toggleWordWrap: /
+ * toggleIndentGuides: / toggleLineNumbers: write the default and propagate
+ * to every editor). */
+void       editor_set_word_wrap(gboolean on);
+/* GAP-175 — EOL mode (SC_EOL_*) detected from loaded text; pref fallback. */
+int        editor_detect_eol(const char *utf8, gsize utf8_len);
+void       editor_set_show_indent_guides(gboolean on);
+void       editor_set_show_line_numbers(gboolean on);
 void       editor_mark_dirty(NppDoc *doc);        /* GAP-88i force-dirty    */
 gboolean   editor_save(void);                      /* save current doc       */
 gboolean   editor_save_at(int page);               /* save specific page     */
@@ -95,6 +124,8 @@ void       editor_refresh_all_tab_labels(void);
 /* GAP-32 — apply the "wrap tabs" pref (build/dissolve the flow strip). */
 void       editor_tabstrip_sync(void);
 void       editor_reload_current(void);            /* reload current doc from disk */
+gboolean   editor_plugin_reload_file(const char *path,
+                                     gboolean with_alert); /* GAP-190 */
 void       editor_reload_as(const char *encoding); /* re-read with forced encoding */
 gboolean   editor_close_page(int page);            /* -1 = current           */
 gboolean   editor_close_sci(GtkWidget *sci);        /* close one exact tab     */
@@ -181,9 +212,17 @@ void main_apply_view_symbols(GtkWidget *sci); /* apply margin widths to one sci 
 void main_doclist_refresh(void);              /* rebuild Document List panel */
 void main_do_print(void);                     /* straight to default printer (Print Now) */
 void main_do_print_dialog(void);              /* show the system print dialog */
+void main_chrome_update(void);                /* GAP-170 — recompute toolbar/status/tab/menu chrome */
 
 /* Open a file (or switch to it if already open) then jump to a 1-based line. */
 void   editor_open_and_goto(const char *path, int line);
+
+/* GAP-131 — reveal a found match: unfold its lines, jump-scroll to the
+ * vertical middle when off-screen (no-op when visible), scroll the whole
+ * match into view horizontally, select it with the caret at the
+ * direction-appropriate end (Windows displaySectionCentered port). */
+void   editor_display_section_centered(GtkWidget *sci, sptr_t pos_start,
+                                       sptr_t pos_end, gboolean downwards);
 
 /* Incremental search bar (Ctrl+I) */
 void editor_incr_search_show(void);

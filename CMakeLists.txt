@@ -20,7 +20,6 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED gtk4)
-pkg_check_modules(ADW  REQUIRED libadwaita-1)
 pkg_check_modules(UCHARDET REQUIRED uchardet)   # GAP-57 CJK detection
 pkg_check_modules(GLIB2 REQUIRED glib-2.0)
 pkg_check_modules(PANGO REQUIRED pango)
@@ -50,6 +49,19 @@ endif()
 set(NPP_ONNXRUNTIME_ROOT "")
 if(ONNXRUNTIME_ROOT)
     set(NPP_ONNXRUNTIME_ROOT "${ONNXRUNTIME_ROOT}")
+endif()
+
+# GAP-171 Paste with Hyperlinks (offline HTML parse). Packaging builds set
+# NPP_LIBXML2_STATIC_PREFIX (tools/build-libxml2-static.sh) to link a
+# minimal --without-icu libxml2 STATICALLY: Ubuntu 26 removed the libxml2
+# package/soname (2.14 break), and the distro's own libxml2.a would drag in
+# version-churning ICU sonames. Dev builds keep the system dylib.
+if(NPP_LIBXML2_STATIC_PREFIX)
+    set(LIBXML2_INCLUDE_DIRS "${NPP_LIBXML2_STATIC_PREFIX}/include/libxml2")
+    set(LIBXML2_LIBRARIES "${NPP_LIBXML2_STATIC_PREFIX}/lib/libxml2.a" m)
+    set(LIBXML2_LIBRARY_DIRS "")
+else()
+    pkg_check_modules(LIBXML2 REQUIRED libxml-2.0)
 endif()
 
 set(SCI_ROOT "${CMAKE_SOURCE_DIR}/scintilla")
@@ -142,6 +154,8 @@ add_library(npp_semantic STATIC
     "${SRC}/semantic/ModelZoo.cpp"
     "${SRC}/semantic/BackgroundWorker.cpp"
     "${SRC}/semantic/CancellableSpawn.cpp"
+    "${SRC}/semantic/DocumentTrack.cpp"
+    "${SRC}/semantic/EmbedFallback.cpp"
     "${SRC}/semantic/OrtRuntime.cpp"
 )
 target_include_directories(npp_semantic PUBLIC
@@ -164,12 +178,15 @@ target_link_libraries(npp_semantic PUBLIC
 set(APP_SRCS
     # Glue
     "${SRC}/main.c"
+    "${SRC}/instance_router.c"
     "${SRC}/lexilla_bridge.cpp"
     "${SRC}/fuzzy_bridge.cpp"
     "${SRC}/semantic_search.cpp"
+    "${SRC}/indicator_alloc.c"
     "${CMAKE_SOURCE_DIR}/fuzzy/FuzzyMatcher.cxx"
     "${CMAKE_SOURCE_DIR}/fuzzy/FuzzyText.cxx"
     "${SRC}/recent.c"
+    "${SRC}/fileassoc.c"
     "${SRC}/updatecheck.c"
     "${SRC}/updatecard.c"
     "${SRC}/stubs.c"
@@ -211,6 +228,7 @@ set(APP_SRCS
     # G8 — side panels
     "${SRC}/docmap.c"
     "${SRC}/funclist.c"
+    "${SRC}/funclist_xml.c"
     "${SRC}/workspace.c"
     "${SRC}/searchresults.c"
     "${SRC}/charpanel.c"
@@ -242,6 +260,8 @@ set(APP_SRCS
     "${SRC}/ctxmenu.c"
     # P6 — toolbarButtonsConf.xml parser
     "${SRC}/toolbarconf.c"
+    # GAP-171 — Paste Special ▸ Paste with Hyperlinks (HTML/RTF → [text](url))
+    "${SRC}/pastelinks.c"
 )
 
 add_executable(nextpad_pp ${APP_SRCS})
@@ -256,7 +276,7 @@ target_include_directories(nextpad_pp PRIVATE
     "${CMAKE_SOURCE_DIR}/regex"
     "${CMAKE_SOURCE_DIR}/fuzzy"
     "${CMAKE_SOURCE_DIR}/fuzzy/rapidfuzz"
-    ${GTK4_INCLUDE_DIRS} ${ADW_INCLUDE_DIRS}
+    ${GTK4_INCLUDE_DIRS} ${LIBXML2_INCLUDE_DIRS}
 )
 # RESOURCES_DIR is baked in at compile time. For a dev build it points at
 # the in-tree resources/. For a packaged build, pass -DNPP_RES_DIR=<path>
@@ -272,7 +292,7 @@ target_compile_definitions(nextpad_pp PRIVATE
     NPP_LEX_VERSION="${NPP_LEX_VERSION}"
     NPP_SCI_PATCHES=${NPP_SCI_PATCHES}
 )
-target_compile_options(nextpad_pp PRIVATE ${GTK4_CFLAGS_OTHER} ${ADW_CFLAGS_OTHER})
+target_compile_options(nextpad_pp PRIVATE ${GTK4_CFLAGS_OTHER})
 set_source_files_properties("${SRC}/lexilla_bridge.cpp" PROPERTIES
     COMPILE_OPTIONS "-include;cstdint")
 
@@ -294,14 +314,16 @@ set_target_properties(nextpad_pp PROPERTIES
     BUILD_RPATH   "${SCI_ROOT}/bin"
     INSTALL_RPATH "$ORIGIN/../lib/nextpad-plus-plus")
 
+find_package(X11)   # Window menu: Move to Monitor (X11 sessions only)
 target_link_libraries(nextpad_pp PRIVATE
     "${SCI_SO}"
     lexilla
     npp_semantic
-    ${GTK4_LIBRARIES} ${ADW_LIBRARIES} ${UCHARDET_LIBRARIES}
+    ${GTK4_LIBRARIES} ${UCHARDET_LIBRARIES} ${LIBXML2_LIBRARIES}
+    ${X11_LIBRARIES}
     m
 )
-target_link_directories(nextpad_pp PRIVATE ${GTK4_LIBRARY_DIRS} ${ADW_LIBRARY_DIRS} ${UCHARDET_LIBRARY_DIRS})
+target_link_directories(nextpad_pp PRIVATE ${GTK4_LIBRARY_DIRS} ${UCHARDET_LIBRARY_DIRS} ${LIBXML2_LIBRARY_DIRS})
 
 # -----------------------------------------------------------------------------
 # Install / packaging targets
@@ -364,11 +386,28 @@ if(NPP_BUNDLE_ONNXRUNTIME)
 endif()
 # Install the contents of resources/ directly under .../nextpad-plus-plus
 # so the tree matches RESOURCES_DIR (= NPP_RES_DIR) baked into the binary.
+# GAP-137 — ALLOW-list, not a deny-list. The shipped payload is exactly
+# three file types (.png icons, .xml configs/themes/parsers, the single
+# udl-ac-index.json), so matching those three keeps every future stray
+# out of the package by construction; a deny-list would need updating
+# every time something new lands in the tree, which is how the 1.1.0
+# packages ended up carrying ~3 MB of dead weight. The EXCLUDEs below
+# cover what an allow-list cannot: directories (FILES_MATCHING filters
+# files only) and macOS artwork that happens to be .png.
 install(DIRECTORY resources/ DESTINATION ${CMAKE_INSTALL_DATADIR}/nextpad-plus-plus
+        # FILES_MATCHING must precede every PATTERN (CMake requirement).
+        FILES_MATCHING
+        PATTERN "*.png"
+        PATTERN "*.svg"     # panel-chrome *-symbolic.svg (panel_frame.c, 2026-08-11)
+        PATTERN "*.xml"
+        PATTERN "*.json"
         PATTERN ".git" EXCLUDE
         # The hicolor tree is installed separately under share/icons/hicolor
         # for the system icon theme; don't duplicate it here.
-        PATTERN "icons/hicolor" EXCLUDE)
+        PATTERN "icons/hicolor" EXCLUDE
+        PATTERN "en.lproj" EXCLUDE          # macOS bundle strings
+        PATTERN "tmp" EXCLUDE               # scratch dirs never ship
+        PATTERN "dmg-background*" EXCLUDE)  # macOS installer artwork (.png)
 
 install(FILES packaging/nextpad-plus-plus.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications
@@ -397,7 +436,10 @@ install(DIRECTORY resources/icons/hicolor/
         FILES_MATCHING PATTERN "nextpad-plus-plus.*")
 
 enable_testing()
-add_executable(npp_semantic_tests "${CMAKE_SOURCE_DIR}/tests/semantic/test_semantic.cpp")
+add_executable(npp_semantic_tests
+    "${CMAKE_SOURCE_DIR}/tests/semantic/test_semantic.cpp"
+    "${SRC}/indicator_alloc.c")
+target_include_directories(npp_semantic_tests PRIVATE "${SRC}")
 target_link_libraries(npp_semantic_tests PRIVATE npp_semantic)
 target_compile_definitions(npp_semantic_tests PRIVATE
     SEMANTIC_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/semantic"
@@ -426,4 +468,32 @@ if(Python3_Interpreter_FOUND)
                 $<TARGET_FILE:npp_semantic_tests>
                 $<TARGET_FILE:npp_semantic_lifecycle>)
     set_tests_properties(semantic-ort-absent PROPERTIES TIMEOUT 30)
+endif()
+
+# -----------------------------------------------------------------------------
+# Terminal editor (`npp`) — opt-in. Off by default so this configure produces
+# exactly the GUI's targets; ON builds tui/ (scintilla_curses, the ported
+# chrome, the headless npp_core through src/sci_backend.h's CURSES seam) and
+# registers the first ctest entries. See tui/CMakeLists.txt and docs/12 §8.
+# -----------------------------------------------------------------------------
+option(NPP_BUILD_TUI "Build the terminal editor (npp)" OFF)
+if(NPP_BUILD_TUI)
+    pkg_check_modules(NCURSESW REQUIRED ncursesw)   # Debian: adds -ltinfo
+    # Packaging builds (make-deb/make-rpm) set NPP_STATIC_NCURSES: npp then
+    # carries ncurses inside instead of trusting the host's flavor. The
+    # distros VERSION their ncurses symbols differently — Debian NCURSESW6_*,
+    # openSUSE NCURSES6_TINFO_* only (GH #8: hard loader error on Tumbleweed),
+    # Fedora none (cosmetic loader warnings) — so a foreign-built dynamic npp
+    # can never be right everywhere. Ubuntu's libncursesw.a is dependency-
+    # clean (no ICU-style baggage; +~370 KB raw, ~120 KB compressed) and
+    # terminfo is still read from the host at runtime, same binary format
+    # everywhere. Dev builds stay dynamic.
+    if(NPP_STATIC_NCURSES)
+        find_library(NCURSESW_A NAMES libncursesw.a REQUIRED)
+        find_library(TINFO_A    NAMES libtinfo.a    REQUIRED)
+        set(NCURSESW_LIBRARIES ${NCURSESW_A} ${TINFO_A})
+    endif()
+    add_subdirectory(tui)
+    install(FILES packaging/npp.1
+            DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 endif()

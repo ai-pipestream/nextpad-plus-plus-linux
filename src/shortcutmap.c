@@ -17,10 +17,12 @@
  */
 
 #include "shortcutmap.h"
+#include "run.h"
 #include "paths.h"
 #include "gtk_compat.h"
 #include "branding.h"
 #include "macro.h"
+#include "plugin.h"
 
 #include <gtk/gtk.h>
 #include <gdk/gdkkeysyms.h>
@@ -183,6 +185,46 @@ static int sck_from_vk(guint vk) {
     return 0;   /* F-keys etc.: not assignable into the Scintilla keymap */
 }
 
+/* GAP-186 (macOS bd42466 #268) — the character a printable key produces
+ * WITH Shift held, for the US layout that shortcuts.xml's Windows VK
+ * codes already assume. Returns 0 for keys that carry no case.
+ *
+ * Needed because GDK delivers the SHIFTED keyval ('!', '+') and the
+ * GTK4 backend passes ASCII through as-is (only letters are folded to
+ * upper case — ScintillaView.cxx key_pressed), while sck_from_vk
+ * registers the unshifted character ('1', '='); KeyMap::Find is an
+ * exact lookup, so a Shift shortcut registered only under the unshifted
+ * form can never match. Letters need no entry here: sck_from_vk already
+ * yields the upper-case form GDK delivers under Shift (the macOS table
+ * has a letter branch only because its unshifted map folded to lower
+ * case). */
+static int shifted_sck(guint vk) {
+    switch (vk) {
+        case '1': return '!';
+        case '2': return '@';
+        case '3': return '#';
+        case '4': return '$';
+        case '5': return '%';
+        case '6': return '^';
+        case '7': return '&';
+        case '8': return '*';
+        case '9': return '(';
+        case '0': return ')';
+        case 186: return ':';   /* VK_OEM_1      ; */
+        case 187: return '+';   /* VK_OEM_PLUS   = */
+        case 188: return '<';   /* VK_OEM_COMMA  , */
+        case 189: return '_';   /* VK_OEM_MINUS  - */
+        case 190: return '>';   /* VK_OEM_PERIOD . */
+        case 191: return '?';   /* VK_OEM_2      / */
+        case 192: return '~';   /* VK_OEM_3      ` */
+        case 219: return '{';   /* VK_OEM_4      [ */
+        case 220: return '|';   /* VK_OEM_5      \ */
+        case 221: return '}';   /* VK_OEM_6      ] */
+        case 222: return '"';   /* VK_OEM_7      ' */
+        default:  return 0;
+    }
+}
+
 /* Names exposed in the Modify-dialog key dropdown. The first entry MUST
  * be "None" (= unbound). Order matches the macOS popup. */
 static const char *const KEY_POPUP[] = {
@@ -294,7 +336,12 @@ static const SciKeyDef SCI_DEFS[] = {
     {"SCI_CLEAR",                2180, FALSE, FALSE, FALSE, 46},
     {"SCI_CLEARALL",             2004, FALSE, FALSE, FALSE,  0},
     {"SCI_UNDO",                 2176, TRUE,  FALSE, FALSE, 'Z'},
-    {"SCI_REDO",                 2011, TRUE,  FALSE, TRUE,  'Z'},
+    /* GAP-188 — the six cells below mirror the REAL GTK MapDefault
+     * (KeyMap.cxx, OS_X_KEYS=0), not the Windows table macOS's
+     * scintKeyDefs shows: Redo is Ctrl+Y here (which overlaps app.redo
+     * — a genuine conflict the checker can now see), plain/Shift Home
+     * run VCHome/VCHomeExtend, and LineCopy is Ctrl+Shift+T. */
+    {"SCI_REDO",                 2011, TRUE,  FALSE, FALSE, 'Y'},
     {"SCI_NEWLINE",              2329, FALSE, FALSE, FALSE, 13},
     {"SCI_TAB",                  2327, FALSE, FALSE, FALSE,  9},
     {"SCI_BACKTAB",              2328, FALSE, FALSE, TRUE,   9},
@@ -329,10 +376,10 @@ static const SciKeyDef SCI_DEFS[] = {
     {"SCI_WORDPARTLEFTEXTEND",   2391, TRUE,  FALSE, TRUE,  191},
     {"SCI_WORDPARTRIGHT",        2392, TRUE,  FALSE, FALSE, 220},
     {"SCI_WORDPARTRIGHTEXTEND",  2393, TRUE,  FALSE, TRUE,  220},
-    {"SCI_HOME",                 2312, FALSE, FALSE, FALSE, 36},
-    {"SCI_HOMEEXTEND",           2313, FALSE, FALSE, TRUE,  36},
-    {"SCI_VCHOME",               2331, FALSE, FALSE, FALSE,  0},
-    {"SCI_VCHOMEEXTEND",         2332, FALSE, FALSE, FALSE,  0},
+    {"SCI_HOME",                 2312, FALSE, FALSE, FALSE,  0},
+    {"SCI_HOMEEXTEND",           2313, FALSE, FALSE, FALSE,  0},
+    {"SCI_VCHOME",               2331, FALSE, FALSE, FALSE, 36},
+    {"SCI_VCHOMEEXTEND",         2332, FALSE, FALSE, TRUE,  36},
     {"SCI_LINEEND",              2314, FALSE, FALSE, FALSE, 35},
     {"SCI_LINEENDEXTEND",        2315, FALSE, FALSE, TRUE,  35},
     {"SCI_DOCUMENTSTART",        2316, TRUE,  FALSE, FALSE, 36},
@@ -350,7 +397,7 @@ static const SciKeyDef SCI_DEFS[] = {
     {"SCI_DELLINERIGHT",         2396, TRUE,  FALSE, TRUE,  46},
     {"SCI_LINEDELETE",           2338, TRUE,  FALSE, TRUE,  'L'},
     {"SCI_LINECUT",              2337, TRUE,  FALSE, FALSE, 'L'},
-    {"SCI_LINECOPY",             2455, TRUE,  FALSE, TRUE,  'X'},
+    {"SCI_LINECOPY",             2455, TRUE,  FALSE, TRUE,  'T'},
     {"SCI_LINETRANSPOSE",        2339, TRUE,  FALSE, FALSE, 'T'},
     {"SCI_CUT",                  2177, TRUE,  FALSE, FALSE, 'X'},
     {"SCI_COPY",                 2178, TRUE,  FALSE, FALSE, 'C'},
@@ -592,6 +639,108 @@ void shortcutmap_apply_sci_overrides(GtkWidget *sci)
                  | (r->has_super ? SCMOD_SUPER : 0);
         scintilla_send_message(SCINTILLA(sci), SCI_ASSIGNCMDKEY,
             (uptr_t)(sck | (mods << 16)), (sptr_t)r->command_id);
+        /* GAP-186 — with Shift held GDK delivers the shifted keyval, so
+         * also register that form (macOS registers both too). */
+        if (r->has_shift) {
+            int shifted = shifted_sck(r->keycode);
+            if (shifted)
+                scintilla_send_message(SCINTILLA(sci), SCI_ASSIGNCMDKEY,
+                    (uptr_t)(shifted | (mods << 16)), (sptr_t)r->command_id);
+        }
+    }
+
+    g_ptr_array_free(x.macros,  TRUE);
+    g_ptr_array_free(x.runcmds, TRUE);
+    g_ptr_array_free(x.plugins, TRUE);
+    g_ptr_array_free(x.intcmds, TRUE);
+    g_hash_table_destroy(x.sci_over);
+    if (x.current_cmd_text) g_string_free(x.current_cmd_text, TRUE);
+    g_free(x.current_cmd_name);
+}
+
+static gchar *gtk_accel_string_for_row(const ShortcutRow *r);
+
+/* Bind the stored <PluginCommands> shortcuts at startup (the mapper's
+ * Save pushes them live, but nothing re-applied them on the next
+ * launch). Safe to call before the plugin-check actions exist —
+ * GtkApplication accels are keyed by NAME and take effect when the
+ * action is added. Call after plugin_load_all(). */
+void shortcutmap_apply_plugin_accels(void)
+{
+    GApplication *gapp = g_application_get_default();
+    if (!GTK_IS_APPLICATION(gapp)) return;
+    GtkApplication *app = GTK_APPLICATION(gapp);
+
+    XmlCtx x = {0};
+    x.macros  = g_ptr_array_new_with_free_func(shortcut_row_free);
+    x.runcmds = g_ptr_array_new_with_free_func(shortcut_row_free);
+    x.plugins = g_ptr_array_new_with_free_func(shortcut_row_free);
+    x.intcmds = g_ptr_array_new_with_free_func(shortcut_row_free);
+    x.sci_over = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                       NULL, shortcut_row_free);
+    load_shortcuts_xml(&x);
+
+    for (guint i = 0; i < x.plugins->len; i++) {
+        ShortcutRow *r = g_ptr_array_index(x.plugins, i);
+        if (!r->keycode) continue;
+        /* (moduleName, FuncItem index) → runtime cmdID */
+        int cid = -1;
+        for (int pi = 0; pi < plugin_count() && cid < 0; pi++) {
+            if (g_strcmp0(plugin_name_at(pi), r->plugin_name) != 0)
+                continue;
+            if (r->command_id >= 0 && r->command_id < plugin_func_count(pi))
+                cid = plugin_func_cmd_id(pi, r->command_id);
+        }
+        if (cid < 0) continue;                /* plugin not loaded */
+        gchar *acc = gtk_accel_string_for_row(r);
+        if (!acc) continue;
+        gchar *act = g_strdup_printf("app.plugin-check-%d", cid);
+        const gchar *accels[2] = { acc, NULL };
+        gtk_application_set_accels_for_action(app, act, accels);
+        g_free(act);
+        g_free(acc);
+    }
+
+    g_ptr_array_free(x.macros,  TRUE);
+    g_ptr_array_free(x.runcmds, TRUE);
+    g_ptr_array_free(x.plugins, TRUE);
+    g_ptr_array_free(x.intcmds, TRUE);
+    g_hash_table_destroy(x.sci_over);
+    if (x.current_cmd_text) g_string_free(x.current_cmd_text, TRUE);
+    g_free(x.current_cmd_name);
+}
+
+/* GAP-167 — bind the stored <InternalCommands> (main-menu) overrides at
+ * startup. The mapper's Save pushed them live (push_live_accels) and wrote
+ * them to shortcuts.xml, but nothing replayed them on the next launch —
+ * only macros and plugin keys were — so a remapped main-menu shortcut
+ * silently reverted to the default after a restart (the inverse of macOS
+ * #265, fixed by NppApplyShortcutToMenuItem applying one table at launch
+ * and on save). Call AFTER the default set_accel() block in main.c, since
+ * an override must win over the default. Key="0" rows unbind. */
+void shortcutmap_apply_main_accels(void)
+{
+    GApplication *gapp = g_application_get_default();
+    if (!GTK_IS_APPLICATION(gapp)) return;
+    GtkApplication *app = GTK_APPLICATION(gapp);
+
+    XmlCtx x = {0};
+    x.macros  = g_ptr_array_new_with_free_func(shortcut_row_free);
+    x.runcmds = g_ptr_array_new_with_free_func(shortcut_row_free);
+    x.plugins = g_ptr_array_new_with_free_func(shortcut_row_free);
+    x.intcmds = g_ptr_array_new_with_free_func(shortcut_row_free);
+    x.sci_over = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                       NULL, shortcut_row_free);
+    load_shortcuts_xml(&x);
+
+    for (guint i = 0; i < x.intcmds->len; i++) {
+        ShortcutRow *r = g_ptr_array_index(x.intcmds, i);
+        if (!r->action_id || !*r->action_id) continue;
+        gchar *acc = gtk_accel_string_for_row(r);   /* NULL when Key=0 */
+        const gchar *accels[2] = { acc, NULL };
+        gtk_application_set_accels_for_action(app, r->action_id,
+            acc ? accels : (const gchar *[]){ NULL });
+        g_free(acc);
     }
 
     g_ptr_array_free(x.macros,  TRUE);
@@ -715,6 +864,12 @@ static void load_main_menu(ShortcutMapper *m, GPtrArray *overrides) {
             g_action_group_get_action_parameter_type(G_ACTION_GROUP(app),
                                                      names[i]);
         if (pt) continue;
+        /* GAP-189 (macOS bada446) — an installer action that writes into
+         * the user's PATH has no business behind a keyboard shortcut; an
+         * accidental press would be alarming. First named skip; the rest
+         * of the Help menu stays in the table so the conflict checker
+         * keeps seeing those shortcuts. */
+        if (g_strcmp0(names[i], "install-cli") == 0) continue;
 
         ShortcutRow *r = g_new0(ShortcutRow, 1);
         r->action_id = g_strdup_printf("app.%s", names[i]);
@@ -853,7 +1008,9 @@ static void refresh_tab(SmTab t) {
     GtkListStore *store = G->stores[t];
     if (!store) return;
     gtk_list_store_clear(store);
-    const char *needle = gtk_entry_get_text(GTK_ENTRY(G->search));
+    /* GTK4: GtkSearchEntry is NOT a GtkEntry subclass (GTK3 was) —
+     * read through the GtkEditable interface both implement. */
+    const char *needle = gtk_editable_get_text(GTK_EDITABLE(G->search));
     GPtrArray *rows = G->rows[t];
     int rownum = 0;
     for (guint i = 0; i < rows->len; i++) {
@@ -886,6 +1043,7 @@ static ShortcutRow *selected_row(SmTab t) {
 }
 
 static void update_conflict_label_for(const ShortcutRow *r) {
+    if (!G || !G->conflict_label) return;   /* mid-construction */
     if (!r || r->keycode == 0) {
         gtk_label_set_markup(GTK_LABEL(G->conflict_label),
             "<span size='small'>No shortcut conflicts for this item.</span>");
@@ -1071,15 +1229,20 @@ static void push_live_accels(void) {
     if (!GTK_IS_APPLICATION(gapp)) return;
     GtkApplication *app = GTK_APPLICATION(gapp);
 
-    GPtrArray *rows = G->rows[TAB_MAIN];
-    for (guint i = 0; i < rows->len; i++) {
-        ShortcutRow *r = (ShortcutRow *)g_ptr_array_index(rows, i);
-        if (!r->action_id || !*r->action_id) continue;
-        gchar *acc = gtk_accel_string_for_row(r);
-        const gchar *accels[2] = { acc ? acc : NULL, NULL };
-        gtk_application_set_accels_for_action(app, r->action_id,
-            acc ? accels : (const gchar *[]){ NULL });
-        g_free(acc);
+    /* Main menu + Plugin commands — both bind via GtkApplication accels
+     * (plugin rows carry "app.plugin-check-<cmdID>" action ids). */
+    static const int accel_tabs[] = { TAB_MAIN, TAB_PLUGIN };
+    for (gsize t = 0; t < G_N_ELEMENTS(accel_tabs); t++) {
+        GPtrArray *rows = G->rows[accel_tabs[t]];
+        for (guint i = 0; i < rows->len; i++) {
+            ShortcutRow *r = (ShortcutRow *)g_ptr_array_index(rows, i);
+            if (!r->action_id || !*r->action_id) continue;
+            gchar *acc = gtk_accel_string_for_row(r);
+            const gchar *accels[2] = { acc ? acc : NULL, NULL };
+            gtk_application_set_accels_for_action(app, r->action_id,
+                acc ? accels : (const gchar *[]){ NULL });
+            g_free(acc);
+        }
     }
 }
 
@@ -1191,6 +1354,10 @@ static void do_save(void) {
     macro_push_accels();
     /* GAP-52 — Scintilla-command overrides become live immediately. */
     editor_foreach_sci(shortcutmap_apply_sci_overrides);
+    /* GAP-145 — the Run tab edits the same <UserDefinedCommands> store
+     * the Run menu lists; re-read it so edits/deletes appear at once
+     * (macOS rebuildRunMenu after every shortcuts.xml write). */
+    run_menu_rebuild();
     G->dirty = FALSE;
 }
 
@@ -1258,6 +1425,7 @@ static void on_search_changed(GtkSearchEntry *e, gpointer ud) {
 
 static void on_tab_changed(GtkNotebook *nb, GtkWidget *page, guint pn, gpointer ud) {
     (void)nb; (void)page; (void)ud;
+    if (!G || !G->btn_delete) return;       /* mid-construction */
     gtk_widget_set_sensitive(G->btn_delete,
         pn == TAB_MACROS || pn == TAB_RUN);
     update_conflict_label_for(NULL);
@@ -1375,6 +1543,46 @@ static void sync_macro_rows(void) {
     }
 }
 
+/* Plugins tab — live FuncItem enumeration (macOS _loadPluginEntries
+ * walks the Plugins menu; the loaded-plugin registry is the same truth
+ * here), with <PluginCommands> XML overrides merged on top. The tab
+ * used to show ONLY the XML rows, which is empty on a fresh install —
+ * so no plugin command was ever mappable (user report 2026-08-13).
+ * internalID = FuncItem INDEX within its plugin (Windows schema);
+ * accels bind to the per-command action "app.plugin-check-<cmdID>". */
+static void load_plugin_rows(ShortcutMapper *m, GPtrArray *overrides) {
+    for (int pi = 0; pi < plugin_count(); pi++) {
+        const char *pname = plugin_name_at(pi);
+        int nf = plugin_func_count(pi);
+        for (int fi = 0; fi < nf; fi++) {
+            const char *fname = plugin_func_name(pi, fi);
+            if (!fname || !*fname || g_strcmp0(fname, "-") == 0)
+                continue;                       /* separators */
+            ShortcutRow *r = g_new0(ShortcutRow, 1);
+            r->name        = g_strdup(fname);
+            r->plugin_name = g_strdup(pname ? pname : "");
+            r->category    = g_strdup(pname ? pname : "");
+            r->command_id  = fi;
+            r->action_id   = g_strdup_printf("app.plugin-check-%d",
+                                 plugin_func_cmd_id(pi, fi));
+            for (guint i = 0; i < overrides->len; i++) {
+                ShortcutRow *o = g_ptr_array_index(overrides, i);
+                if (o->command_id != fi ||
+                    g_strcmp0(o->plugin_name, r->plugin_name) != 0)
+                    continue;
+                r->has_ctrl  = o->has_ctrl;
+                r->has_alt   = o->has_alt;
+                r->has_shift = o->has_shift;
+                r->has_super = o->has_super;
+                r->keycode   = o->keycode;
+                r->modified  = TRUE;   /* re-persist on Save */
+                break;
+            }
+            g_ptr_array_add(m->rows[TAB_PLUGIN], r);
+        }
+    }
+}
+
 static void load_all_data(void) {
     for (int t = 0; t < TAB_COUNT; t++)
         G->rows[t] = g_ptr_array_new_with_free_func(shortcut_row_free);
@@ -1396,9 +1604,7 @@ static void load_all_data(void) {
         g_ptr_array_add(G->rows[TAB_RUN], g_ptr_array_index(x.runcmds, i));
     g_ptr_array_set_free_func(x.runcmds, NULL);
 
-    for (guint i = 0; i < x.plugins->len; i++)
-        g_ptr_array_add(G->rows[TAB_PLUGIN], g_ptr_array_index(x.plugins, i));
-    g_ptr_array_set_free_func(x.plugins, NULL);
+    load_plugin_rows(G, x.plugins);
 
     load_main_menu(G, x.intcmds);
     load_scintilla(G, x.sci_over);
@@ -1443,10 +1649,11 @@ static void build_ui(GtkWidget *parent) {
                      G_CALLBACK(on_search_changed), NULL);
     npp_box_pack(GTK_BOX(root), G->search, FALSE, 0);
 
-    /* Notebook */
+    /* Notebook. NOTE: "switch-page" is connected at the END of this
+     * constructor — the first append_page fires it, and the handler
+     * touches btn_delete/conflict_label which don't exist yet (the
+     * two Gtk-CRITICALs on open, user report 2026-08-13). */
     G->notebook = gtk_notebook_new();
-    g_signal_connect(G->notebook, "switch-page",
-                     G_CALLBACK(on_tab_changed), NULL);
     npp_box_pack(GTK_BOX(root), G->notebook, TRUE, 0);
 
     static const struct { SmTab t; const char *title; gboolean cat; } TABS[] = {
@@ -1493,6 +1700,11 @@ static void build_ui(GtkWidget *parent) {
 
     /* Delete is only active on Macros/Run tabs */
     gtk_widget_set_sensitive(G->btn_delete, FALSE);
+
+    /* Now that every widget the handler touches exists (see NOTE at the
+     * notebook above). */
+    g_signal_connect(G->notebook, "switch-page",
+                     G_CALLBACK(on_tab_changed), NULL);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════ */

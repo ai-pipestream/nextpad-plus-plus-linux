@@ -28,6 +28,7 @@
  * etc. continue to work transparently after wrapping.
  */
 #include "panel_frame.h"
+#include "prefs.h"
 #include "gtk_compat.h"
 #include "floating.h"
 
@@ -44,6 +45,11 @@ typedef struct {
     GtkWidget *title_label;
     GtkWidget *pop_button;
     GtkWidget *pop_image;     /* GtkImage inside pop_button */
+    GtkWidget *move_button;   /* GAP-123/184 — target-carrying dock button */
+    GtkWidget *move_image;
+    GtkWidget *dock2_button;  /* GAP-184 — the second dock button          */
+    GtkWidget *dock2_image;
+    NppDockSide side;         /* GAP-184 — current dock region            */
     GtkWidget *close_button;
     GtkWidget *separator;
     GtkWidget *content;
@@ -52,6 +58,10 @@ typedef struct {
     int             zoom;       /* per-panel zoom level, steps from 0     */
     GtkCssProvider *zoom_css;   /* font-size scaler, scoped to content    */
 } PanelFrameState;
+
+/* GAP-123 — main.c installs the actual host-move logic; the frame only
+ * owns the button + icon. */
+static void (*s_move_hook)(GtkWidget *frame, NppDockSide target);
 
 #define PF_STATE_KEY "nextpad-panel-frame-state"
 
@@ -159,17 +169,35 @@ static gboolean pf_is_dark(void) {
     return dark;
 }
 
-/* Install the per-frame CSS provider on every styled descendant. We give
- * the provider APPLICATION priority so it overrides theme defaults but
+/* ONE shared provider for the whole frame chrome (GAP-143 follow-up):
+ * reloading its data live-restyles every attached widget, which is what
+ * lets a runtime dark/light switch retheme the title bars — the old
+ * per-widget throwaway providers froze the palette chosen at
+ * construction time. APPLICATION priority: overrides theme defaults,
  * stays below USER. */
+static GtkCssProvider *s_pf_provider = NULL;
+
+static GtkCssProvider *pf_provider(void) {
+    if (!s_pf_provider) {
+        s_pf_provider = gtk_css_provider_new();
+        gtk_css_provider_load_from_data(s_pf_provider,
+            pf_is_dark() ? kFrameCssDark : kFrameCssLight, -1);
+    }
+    return s_pf_provider;
+}
+
 static void pf_apply_css(GtkWidget *target) {
-    GtkCssProvider *p = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(p, pf_is_dark() ? kFrameCssDark : kFrameCssLight,
-                                    -1);
     gtk_style_context_add_provider(gtk_widget_get_style_context(target),
-                                   GTK_STYLE_PROVIDER(p),
+                                   GTK_STYLE_PROVIDER(pf_provider()),
                                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(p);
+}
+
+/* Live frames — for icon refresh on retheme. */
+static GPtrArray *s_pf_frames = NULL;
+
+static void pf_frame_gone(gpointer data, GObject *dead) {
+    (void)data;
+    if (s_pf_frames) g_ptr_array_remove(s_pf_frames, dead);
 }
 
 /* ─────────────────────────────────────────────────────────────────────── */
@@ -184,44 +212,93 @@ static void pf_apply_css(GtkWidget *target) {
 #  define RESOURCES_DIR "resources"
 #endif
 
-/* Pop-out icon: rendered 16×16 (macOS spec). The pop_out/pop_in PNGs are
- * bilevel 48px; 16 is exactly 48/3, a clean integer downscale (no
- * fractional-sample blur). */
-#define PF_POP_ICON_PX 16
-/* Pop-out button box size (matches the macOS _PFPopButton). */
-#define PF_POP_BTN_PX  16
-/* Margin around the pop-out button — macOS renders it with a 4pt inset. */
-#define PF_POP_BTN_MARGIN 4
+/* GAP-123 chrome sizes — the title-bar tool buttons (move-dock, detach)
+ * match the close ✕ button exactly per design: 17×17 button, 14px icon. */
+/* 15 px (user request 2026-08-13): the earlier 16px was to keep the old
+ * SF-symbol art crisp — its 100-unit viewBox strokes landed on
+ * fractional pixels below 16 — but the detach / dock-back SVGs were
+ * redrawn to rasterize cleanly at the smaller size. */
+#define PF_POP_ICON_PX 15
+/* The move-side pictogram is denser art (frame + arrow) — rendered a
+ * step larger so its hairlines survive; the button grows with it. */
+/* 14, not PF_POP_ICON_PX: the sidebar-* family is full-bleed while the
+ * arrow.*.square art keeps ~5% padding inside a 100-unit canvas — at 15 px
+ * the arrow GLYPH is ~13.5 px, so full-bleed icons must render at 14 px
+ * for all four title-bar glyphs to appear the same size (measured from
+ * the rasterized alpha bounds, 2026-09-08; dropped to 13 the same day —
+ * the user matched it against the pop-out glyph on a real desktop and
+ * 13 reads as the equal size). */
+#define PF_MOVE_ICON_PX 13
+#define PF_POP_BTN_PX  17
+/* Margins around the title-bar tool buttons: horizontal spacing is the
+ * user-tuned 5px; vertical stays 4px so the 17px buttons keep the
+ * title bar at its seam-tuned 25px. */
+#define PF_POP_BTN_MARGIN_H 5
+#define PF_POP_BTN_MARGIN_V 4
 
-static GtkWidget *pf_make_pop_image(gboolean popped) {
-    const char *theme_subdir = pf_is_dark() ? "dark" : "standard";
-    const char *icon_name    = popped ? "pop_in" : "pop_out";
+/* GAP-123 — SF Symbol PNG loader. The macOS 2ccf0d9 chrome uses SF
+ * Symbols; the author exported them as PNGs under
+ * resources/icons/<light|dark>/sfsymbols/<symbol name>.png (note: this
+ * icon set uses "light", not the "standard" dir the other assets use).
+ * Pre-scaled to the target size (sharp 1:1 blit, aspect preserved — the
+ * inset.* rectangles are wider than tall). */
+static GtkWidget *pf_sfsymbol_image(const char *symbol, int px,
+                                    const char *fallback_icon) {
     char path[1024];
-    g_snprintf(path, sizeof(path),
-               "%s/icons/%s/panels/toolbar/%s.png",
-               RESOURCES_DIR, theme_subdir, icon_name);
 
-    /* Match the GTK3 port exactly — its pop icon renders sharp. Scale the
-     * source to the FINAL pixel size up front with
-     * gdk_pixbuf_new_from_file_at_size, then gtk_image_new_from_pixbuf.
-     * The image is created already at the target size, so it is blitted
-     * 1:1 with no draw-time GSK rescale (the soft step our texture +
-     * set_pixel_size approach was doing). */
+    /* 2026-08-11 — chrome icons are neutral SVGs named *-symbolic.svg
+     * (resources/icons/standard/panels/toolbar/). Handing them to
+     * GtkImage as a GIcon routes them through the SAME icon machinery
+     * as the window-close-symbolic X: rasterized at DEVICE pixels for
+     * the widget's scale factor (a plain pixbuf is rendered at logical
+     * px and upscaled on HiDPI — the earlier blur), and the -symbolic
+     * suffix recolors the glyph to the widget's foreground, so one
+     * asset serves light and dark. */
+    g_snprintf(path, sizeof(path),
+               "%s/icons/standard/panels/toolbar/%s-symbolic.svg",
+               RESOURCES_DIR, symbol);
     if (g_file_test(path, G_FILE_TEST_EXISTS)) {
-        GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_size(
-            path, PF_POP_ICON_PX, PF_POP_ICON_PX, NULL);
+        GFile *f = g_file_new_for_path(path);
+        GIcon *gi = g_file_icon_new(f);
+        GtkWidget *img = gtk_image_new_from_gicon(gi);
+        gtk_image_set_pixel_size(GTK_IMAGE(img), px);
+        g_object_unref(gi);
+        g_object_unref(f);
+        return img;
+    }
+
+    /* Legacy per-theme PNG exports (pre-2026-08-11 installs). */
+    g_snprintf(path, sizeof(path), "%s/icons/%s/sfsymbols/%s.png",
+               RESOURCES_DIR, pf_is_dark() ? "dark" : "light", symbol);
+    if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+        GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_size(path, px, px, NULL);
         if (pb) {
             GtkWidget *img = gtk_image_new_from_pixbuf(pb);
             g_object_unref(pb);
             return img;
         }
     }
-
-    /* Fallback to stock icons. */
-    GtkWidget *img = gtk_image_new_from_icon_name(
-        popped ? "go-down" : "go-up");
-    gtk_image_set_pixel_size(GTK_IMAGE(img), PF_POP_ICON_PX);
+    GtkWidget *img = gtk_image_new_from_icon_name(fallback_icon);
+    gtk_image_set_pixel_size(GTK_IMAGE(img), px);
     return img;
+}
+
+/* Public wrapper — floating.c uses it for the float-header dock-back
+ * button so the whole chrome shares one icon set. */
+GtkWidget *panel_frame_sfsymbol_image(const char *symbol, int px,
+                                      const char *fallback_icon) {
+    return pf_sfsymbol_image(symbol, px, fallback_icon);
+}
+
+/* GAP-123 chrome restyle (macOS 2ccf0d9): Detach = arrow.up.right.square,
+ * docked-back state = arrow.down.forward.square. The old pop_out/pop_in
+ * PNG pair is retired. */
+static GtkWidget *pf_make_pop_image(gboolean popped) {
+    return popped
+        ? pf_sfsymbol_image("arrow.down.forward.square", PF_POP_ICON_PX,
+                            "go-down")
+        : pf_sfsymbol_image("arrow.up.right.square", PF_POP_ICON_PX,
+                            "go-up");
 }
 
 /* GAP-101 — shared with floating.c for the float-window header chrome:
@@ -317,6 +394,102 @@ static void on_pop_clicked(GtkButton *btn, gpointer ud) {
     pf_refresh_pop_icon(st);
 }
 
+/* ── GAP-123 — move-dock button (macOS 2ccf0d9) ──────────────────────── */
+
+/* GAP-184 (macOS 8b22e9d) — the dock buttons carry explicit TARGETS.
+ * Side-docked frames: [dock-to-bottom][move-across]; bottom-docked
+ * frames: [dock-left][dock-right]. Icons depict the DESTINATION
+ * (Adwaita-grid sidebar pictograms, user asset swaps 2026-08-11 and
+ * 2026-09-08). Targets ride on the buttons as
+ * object data so one click handler serves both. Bottom pictogram =
+ * sidebar-show-bottom-symbolic.svg (user asset 2026-09-08, replacing
+ * the drawn placeholder; the -symbolic suffix must stay LAST in the
+ * filename or GTK skips the dark-theme recolor). */
+static void pf_refresh_move_icon(PanelFrameState *st) {
+    if (!st->move_button) return;
+    const char *sym_a, *fb_a, *tip_a; NppDockSide tgt_a;
+    const char *sym_b, *fb_b, *tip_b; NppDockSide tgt_b;
+    if (st->side == NPP_DOCK_BOTTOM) {
+        sym_a = "sidebar-show";     fb_a = "go-previous";
+        tip_a = "Dock on the left side";  tgt_a = NPP_DOCK_LEFT;
+        sym_b = "sidebar-show-rtl"; fb_b = "go-next";
+        tip_b = "Dock on the right side"; tgt_b = NPP_DOCK_RIGHT;
+    } else {
+        sym_a = "sidebar-show-btm"; fb_a = "go-down";
+        tip_a = "Dock at the bottom";     tgt_a = NPP_DOCK_BOTTOM;
+        if (st->side == NPP_DOCK_LEFT) {
+            sym_b = "sidebar-show-rtl"; fb_b = "go-next";
+            tip_b = "Move to the right side"; tgt_b = NPP_DOCK_RIGHT;
+        } else {
+            sym_b = "sidebar-show";     fb_b = "go-previous";
+            tip_b = "Move to the left side";  tgt_b = NPP_DOCK_LEFT;
+        }
+    }
+    if (st->dock2_button) {
+        GtkWidget *img = pf_sfsymbol_image(sym_a, PF_MOVE_ICON_PX, fb_a);
+        if (st->dock2_image)
+            gtk_container_remove(GTK_CONTAINER(st->dock2_button),
+                                 st->dock2_image);
+        st->dock2_image = img;
+        gtk_container_add(GTK_CONTAINER(st->dock2_button), st->dock2_image);
+        gtk_widget_show(st->dock2_image);
+        gtk_widget_set_tooltip_text(st->dock2_button, tip_a);
+        g_object_set_data(G_OBJECT(st->dock2_button), "npp-dock-target",
+                          GINT_TO_POINTER((int)tgt_a + 1));
+    }
+    GtkWidget *img = pf_sfsymbol_image(sym_b, PF_MOVE_ICON_PX, fb_b);
+    if (st->move_image)
+        gtk_container_remove(GTK_CONTAINER(st->move_button), st->move_image);
+    st->move_image = img;
+    gtk_container_add(GTK_CONTAINER(st->move_button), st->move_image);
+    gtk_widget_show(st->move_image);
+    gtk_widget_set_tooltip_text(st->move_button, tip_b);
+    g_object_set_data(G_OBJECT(st->move_button), "npp-dock-target",
+                      GINT_TO_POINTER((int)tgt_b + 1));
+}
+
+static void on_move_clicked(GtkButton *btn, gpointer ud) {
+    int t = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn),
+                                              "npp-dock-target"));
+    if (s_move_hook && t)
+        s_move_hook(GTK_WIDGET(ud), (NppDockSide)(t - 1));
+}
+
+void panel_frame_set_move_hook(void (*hook)(GtkWidget *frame,
+                                            NppDockSide target)) {
+    s_move_hook = hook;
+}
+
+/* Only frames docked in the side hosts get the button (Search Results
+ * lives in the bottom pane — not movable). */
+void panel_frame_set_movable(GtkWidget *frame, gboolean movable) {
+    PanelFrameState *st = pf_state(frame);
+    if (!st) return;
+    if (st->move_button)  gtk_widget_set_visible(st->move_button, movable);
+    if (st->dock2_button) gtk_widget_set_visible(st->dock2_button, movable);
+}
+
+void panel_frame_set_dock_side(GtkWidget *frame, NppDockSide side) {
+    PanelFrameState *st = pf_state(frame);
+    if (!st) return;
+    st->side = side;
+    pf_refresh_move_icon(st);
+}
+
+NppDockSide panel_frame_dock_side(GtkWidget *frame) {
+    PanelFrameState *st = pf_state(frame);
+    return st ? st->side : NPP_DOCK_RIGHT;
+}
+
+gboolean panel_frame_dock_side_left(GtkWidget *frame) {
+    return panel_frame_dock_side(frame) == NPP_DOCK_LEFT;
+}
+
+const char *panel_frame_get_name(GtkWidget *frame) {
+    PanelFrameState *st = pf_state(frame);
+    return st ? st->name : NULL;
+}
+
 /* Mirror the content widget's visibility onto the wrapper so existing
  * panel modules that call gtk_widget_show/hide on their own content
  * widget continue to work after we've wrapped them. */
@@ -340,6 +513,45 @@ static void on_content_hide(GtkWidget *content, gpointer ud) {
 /* labels and tree/list cell text. Ctrl +/-/0 act on the focused panel.    */
 /* ─────────────────────────────────────────────────────────────────────── */
 
+/* GAP-162 — per-panel zoom persistence (macOS PanelZoom_<Name> keys).
+ * Stored as "name=level" tokens in g_prefs.panel_zoom. */
+static int pf_zoom_load(const char *name)
+{
+    char *copy = g_strdup(g_prefs.panel_zoom);
+    int z = 0;
+    for (char *tok = strtok(copy, " "); tok; tok = strtok(NULL, " ")) {
+        char *eq = strchr(tok, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        if (strcmp(tok, name) == 0) { z = atoi(eq + 1); break; }
+    }
+    g_free(copy);
+    return z;
+}
+
+static void pf_zoom_store(const char *name, int zoom)
+{
+    GString *out = g_string_new(NULL);
+    char *copy = g_strdup(g_prefs.panel_zoom);
+    for (char *tok = strtok(copy, " "); tok; tok = strtok(NULL, " ")) {
+        char *eq = strchr(tok, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        if (strcmp(tok, name) == 0) continue;    /* replaced below */
+        if (out->len + strlen(tok) + 16 >= sizeof(g_prefs.panel_zoom))
+            continue;                            /* keep within the slot */
+        g_string_append_printf(out, "%s%s=%s", out->len ? " " : "",
+                               tok, eq + 1);
+    }
+    g_free(copy);
+    if (zoom != 0)
+        g_string_append_printf(out, "%s%s=%d", out->len ? " " : "",
+                               name, zoom);
+    g_strlcpy(g_prefs.panel_zoom, out->str, sizeof(g_prefs.panel_zoom));
+    g_string_free(out, TRUE);
+    prefs_save();
+}
+
 static void pf_apply_zoom(PanelFrameState *st)
 {
     if (st->zoom < -4) st->zoom = -4;   /* clamp: 60% … 200% */
@@ -362,11 +574,11 @@ static gboolean pf_on_key(GtkEventControllerKey *ctl, guint keyval,
     if (!st || !st->zoom_css) return FALSE;
     switch (keyval) {
     case GDK_KEY_plus:  case GDK_KEY_equal:  case GDK_KEY_KP_Add:
-        st->zoom++;   pf_apply_zoom(st); return TRUE;
+        st->zoom++;   pf_apply_zoom(st); pf_zoom_store(st->name, st->zoom); return TRUE;
     case GDK_KEY_minus: case GDK_KEY_KP_Subtract:
-        st->zoom--;   pf_apply_zoom(st); return TRUE;
+        st->zoom--;   pf_apply_zoom(st); pf_zoom_store(st->name, st->zoom); return TRUE;
     case GDK_KEY_0:     case GDK_KEY_KP_0:
-        st->zoom = 0; pf_apply_zoom(st); return TRUE;
+        st->zoom = 0; pf_apply_zoom(st); pf_zoom_store(st->name, st->zoom); return TRUE;
     }
     return FALSE;
 }
@@ -387,6 +599,7 @@ gboolean panel_frame_zoom_from_focus(GtkWidget *focus, int step)
         if (step == 0) st->zoom = 0;
         else           st->zoom += step;
         pf_apply_zoom(st);
+        pf_zoom_store(st->name, st->zoom);
         return TRUE;
     }
     return FALSE;
@@ -454,6 +667,10 @@ GtkWidget *panel_frame_new(const char *name,
     st->on_close_user  = user;
     g_object_set_data_full(G_OBJECT(frame), PF_STATE_KEY, st, pf_state_free);
 
+    if (!s_pf_frames) s_pf_frames = g_ptr_array_new();
+    g_ptr_array_add(s_pf_frames, frame);
+    g_object_weak_ref(G_OBJECT(frame), pf_frame_gone, NULL);
+
     /* ── Title bar ── */
     st->title_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_size_request(st->title_bar, -1, 25);
@@ -472,16 +689,55 @@ GtkWidget *panel_frame_new(const char *name,
         "nextpad-panel-frame-title");
     pf_apply_css(st->title_label);
 
-    /* Pop-out button — 16×16 with a 4px margin on every side (macOS spec). */
+    /* GAP-123 — move-dock button, left of Detach (macOS 2ccf0d9). Same
+     * box/icon size as the close ✕ (17×17 / 14px, per design). Hidden
+     * until main.c marks the frame movable (side-host panels only). */
+    st->move_button = gtk_button_new();
+    gtk_button_set_has_frame(GTK_BUTTON(st->move_button), FALSE);
+    gtk_widget_set_focus_on_click(st->move_button, FALSE);
+    gtk_widget_set_size_request(st->move_button, PF_POP_BTN_PX, PF_POP_BTN_PX);
+    gtk_widget_set_valign(st->move_button, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_top(st->move_button,    PF_POP_BTN_MARGIN_V);
+    gtk_widget_set_margin_bottom(st->move_button, PF_POP_BTN_MARGIN_V);
+    gtk_widget_set_margin_start(st->move_button,  PF_POP_BTN_MARGIN_H);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(st->move_button),
+        "nextpad-panel-frame-button");
+    pf_apply_css(st->move_button);
+    g_signal_connect(st->move_button, "clicked",
+                     G_CALLBACK(on_move_clicked), frame);
+    gtk_widget_set_visible(st->move_button, FALSE);
+
+    /* GAP-184 — second dock button (dock-to-bottom for side-docked
+     * frames; dock-left when bottom-docked). Same 17×17 chrome. */
+    st->dock2_button = gtk_button_new();
+    gtk_button_set_has_frame(GTK_BUTTON(st->dock2_button), FALSE);
+    gtk_widget_set_focus_on_click(st->dock2_button, FALSE);
+    gtk_widget_set_size_request(st->dock2_button, PF_POP_BTN_PX, PF_POP_BTN_PX);
+    gtk_widget_set_valign(st->dock2_button, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_top(st->dock2_button,    PF_POP_BTN_MARGIN_V);
+    gtk_widget_set_margin_bottom(st->dock2_button, PF_POP_BTN_MARGIN_V);
+    gtk_widget_set_margin_start(st->dock2_button,  PF_POP_BTN_MARGIN_H);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(st->dock2_button),
+        "nextpad-panel-frame-button");
+    pf_apply_css(st->dock2_button);
+    g_signal_connect(st->dock2_button, "clicked",
+                     G_CALLBACK(on_move_clicked), frame);
+    gtk_widget_set_visible(st->dock2_button, FALSE);
+    st->side = NPP_DOCK_RIGHT;
+    pf_refresh_move_icon(st);
+
+    /* Pop-out (detach) button — same 17×17 box as the close ✕. */
     st->pop_button = gtk_button_new();
     gtk_button_set_has_frame(GTK_BUTTON(st->pop_button), FALSE);
     gtk_widget_set_focus_on_click(st->pop_button, FALSE);
     gtk_widget_set_size_request(st->pop_button, PF_POP_BTN_PX, PF_POP_BTN_PX);
     gtk_widget_set_valign(st->pop_button, GTK_ALIGN_CENTER);
-    gtk_widget_set_margin_top(st->pop_button,    PF_POP_BTN_MARGIN);
-    gtk_widget_set_margin_bottom(st->pop_button, PF_POP_BTN_MARGIN);
-    gtk_widget_set_margin_start(st->pop_button,  PF_POP_BTN_MARGIN);
-    gtk_widget_set_margin_end(st->pop_button,    PF_POP_BTN_MARGIN);
+    gtk_widget_set_margin_top(st->pop_button,    PF_POP_BTN_MARGIN_V);
+    gtk_widget_set_margin_bottom(st->pop_button, PF_POP_BTN_MARGIN_V);
+    gtk_widget_set_margin_start(st->pop_button,  PF_POP_BTN_MARGIN_H);
+    gtk_widget_set_margin_end(st->pop_button,    PF_POP_BTN_MARGIN_H);
     gtk_style_context_add_class(
         gtk_widget_get_style_context(st->pop_button),
         "nextpad-panel-frame-button");
@@ -497,9 +753,9 @@ GtkWidget *panel_frame_new(const char *name,
     st->close_button = gtk_button_new();
     gtk_button_set_has_frame(GTK_BUTTON(st->close_button), FALSE);
     gtk_widget_set_focus_on_click(st->close_button, FALSE);
-    gtk_widget_set_size_request(st->close_button, 17, 17);
+    gtk_widget_set_size_request(st->close_button, 14, 14);
     gtk_widget_set_valign(st->close_button, GTK_ALIGN_CENTER);
-    gtk_widget_set_margin_end(st->close_button, 4);
+    gtk_widget_set_margin_end(st->close_button, 5);
     gtk_widget_set_margin_start(st->close_button, 2);
     gtk_style_context_add_class(
         gtk_widget_get_style_context(st->close_button),
@@ -511,7 +767,7 @@ GtkWidget *panel_frame_new(const char *name,
     {
         GtkWidget *x_img = gtk_image_new_from_icon_name(
             "window-close-symbolic");
-        gtk_image_set_pixel_size(GTK_IMAGE(x_img), 14);
+        gtk_image_set_pixel_size(GTK_IMAGE(x_img), 11);
         gtk_container_add(GTK_CONTAINER(st->close_button), x_img);
     }
     gtk_widget_set_tooltip_text(st->close_button, "Close panel");
@@ -519,6 +775,8 @@ GtkWidget *panel_frame_new(const char *name,
                      G_CALLBACK(on_close_clicked), frame);
 
     npp_box_pack(GTK_BOX(st->title_bar), st->title_label, TRUE, 0);
+    npp_box_pack(GTK_BOX(st->title_bar), st->dock2_button, FALSE, 0);
+    npp_box_pack(GTK_BOX(st->title_bar), st->move_button, FALSE, 0);
     npp_box_pack(GTK_BOX(st->title_bar), st->pop_button, FALSE, 0);
     npp_box_pack(GTK_BOX(st->title_bar), st->close_button, FALSE, 0);
 
@@ -542,12 +800,13 @@ GtkWidget *panel_frame_new(const char *name,
 
     /* Per-panel content zoom (Ctrl +/-/0): a CSS provider scoped to THIS
      * panel's content, so each panel keeps an independent zoom level. */
-    st->zoom     = 0;
+    st->zoom     = pf_zoom_load(st->name);   /* GAP-162 — persisted */
     st->zoom_css = gtk_css_provider_new();
     gtk_widget_add_css_class(content, "npp-panel-content");
     gtk_style_context_add_provider(gtk_widget_get_style_context(content),
                                    GTK_STYLE_PROVIDER(st->zoom_css),
                                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    if (st->zoom) pf_apply_zoom(st);
     {
         GtkEventController *kc = gtk_event_controller_key_new();
         g_signal_connect(kc, "key-pressed", G_CALLBACK(pf_on_key), NULL);
@@ -572,6 +831,14 @@ void panel_frame_set_title(GtkWidget *frame, const char *title) {
     gtk_label_set_text(GTK_LABEL(st->title_label), title ? title : "");
 }
 
+const char *panel_frame_get_title(GtkWidget *frame) {
+    if (!frame || !GTK_IS_WIDGET(frame)) return NULL;
+    PanelFrameState *st = pf_state(frame);
+    if (!st) return NULL;
+    const char *t = gtk_label_get_text(GTK_LABEL(st->title_label));
+    return (t && *t) ? t : NULL;
+}
+
 void panel_frame_set_chrome_visible(GtkWidget *frame, gboolean visible) {
     g_return_if_fail(GTK_IS_WIDGET(frame));
     PanelFrameState *st = pf_state(frame);
@@ -585,4 +852,23 @@ void panel_frame_set_detachable(GtkWidget *frame, gboolean detachable) {
     PanelFrameState *st = pf_state(frame);
     if (!st || !st->pop_button) return;
     gtk_widget_set_visible(st->pop_button, detachable);
+}
+
+/* GAP-143 follow-up — re-skin every panel-frame title bar after a
+ * light/dark switch: reload the shared CSS provider (restyles all
+ * attached chrome widgets in place) and refresh the SF-symbol icons,
+ * which are baked per-palette PNGs. Called from theme_apply(). */
+void panel_frame_retheme(void)
+{
+    if (s_pf_provider)
+        gtk_css_provider_load_from_data(s_pf_provider,
+            pf_is_dark() ? kFrameCssDark : kFrameCssLight, -1);
+    if (!s_pf_frames) return;
+    for (guint i = 0; i < s_pf_frames->len; i++) {
+        GtkWidget *frame = g_ptr_array_index(s_pf_frames, i);
+        PanelFrameState *st = pf_state(frame);
+        if (!st) continue;
+        pf_refresh_move_icon(st);
+        pf_refresh_pop_icon(st);
+    }
 }

@@ -1,7 +1,11 @@
 #ifndef PREFS_H
 #define PREFS_H
 
+#ifdef NPP_TUI
+#include "gtk_compat.h"   /* headless seam: GtkWidget is an opaque void */
+#else
 #include <gtk/gtk.h>
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Auto-indent modes — values match macOS kPrefAutoIndent so the same
@@ -57,7 +61,13 @@ typedef struct {
     gboolean ac_ignore_numbers;       /* no completion for digit prefix */
     int      caret_blink_rate;        /* ms, 0 = no blink, default 600 */
     gboolean scroll_beyond_last_line; /* default FALSE */
-    gboolean word_wrap;               /* default FALSE */
+    gboolean word_wrap;               /* default FALSE; persisted (GAP-165) */
+    gboolean show_indent_guides;      /* GAP-165 — default TRUE (macOS
+                                       * kPrefShowIndentGuides); persisted */
+    gboolean cjk_wrap;                /* GAP-119 — CJK-friendly word wrap
+                                       * (macOS c020d4b #275), default TRUE;
+                                       * gates the scintilla-patches/0012
+                                       * break-opportunity logic. */
     /* Auto-Insert matched pairs (macOS efbb0a7 / Windows
      * AutoCompletion::insertMatchedChars). */
     gboolean ai_parens;               /* ( )  default FALSE */
@@ -104,6 +114,11 @@ typedef struct {
     gboolean show_full_path_in_title; /* default FALSE */
     gboolean show_status_bar;         /* default TRUE */
     gboolean copy_line_no_selection;  /* copy/cut whole line, default TRUE */
+    int      plugin_split_routing;    /* GAP-160 — report/route the split
+                                         view to plugins (macOS
+                                         pluginSplitViewRouting, def ON) */
+    int      scroll_wheel_gain;       /* GAP-159 — lines per wheel notch:
+                                         1 (off) / 2 / 3 / 5 / 8 / 10 */
     int      toolbar_icon_scale;      /* index 0..5 into pickScales[]
                                        * = {0.50, 0.75, 0.90, 1.00, 1.25, 1.50}.
                                        * Matches macOS kPrefToolbarIconScale
@@ -112,11 +127,19 @@ typedef struct {
     gboolean remember_session;        /* default TRUE */
     gboolean keep_absent_session;     /* default FALSE */
     gboolean panel_keep_state;        /* default TRUE */
+    gboolean funclist_use_xml;        /* GAP-135 — XML function-list parsers; default TRUE (macOS kPrefFuncListUseXML) */
     /* GAP-82/83 — side-panel persistence (panelstate.c owns the
      * formats; prefs.c only loads/stores the raw strings). */
     char     open_side_panels[256];   /* "doclist funclist:popped" */
     char     side_panel_widths[512];  /* "doclist=320 funclist=280" */
+    char     panel_zoom[256];         /* GAP-162 — "workspace=2 git=-1"
+                                         (macOS PanelZoom_* keys) */
     char     floating_panels[512];    /* "funclist=420x600:pinned" */
+    char     panel_dock_heights[512]; /* GAP-184 — "doclist=240 …" (bottom
+                                       * strip height per panel) */
+    char     panel_dock_sides[512];   /* GAP-123 — "doclist=left …";
+                                       * absent = right (macOS
+                                       * PanelDockSides dict) */
     int      appearance;              /* APPEAR_* */
     char     theme_preset[64];        /* "Default" / "DarkModeDefault" / ... */
     char     ui_language[64];         /* localization XML stem; "" = auto-detect */
@@ -163,6 +186,10 @@ typedef struct {
     char     toolbar_color_custom[8];/* "#RRGGBB" */
     gboolean toolbar_color_plugins;
     gboolean toolbar_standard_icons;
+    /* GAP-170 — Preferences ▸ Toolbar "Hide" (macOS 5c876f1
+     * kPrefShowToolbar, upstream string id 6102). Default TRUE;
+     * persisted as hide="yes|no" on the NppToolbar GUIConfig. */
+    gboolean show_toolbar;
 
     /* GAP-43 — Style Configurator Global override "Force ..." flags. */
     gboolean gov_fg, gov_bg, gov_font, gov_font_size;
@@ -205,6 +232,14 @@ typedef struct {
     char     backup_custom_dir[1024]; /* "" = default <user>/backup
                                        * (macOS kPrefBackupDir) */
 
+    /* ── File Association (GAP-128) ─────────────────────────── */
+    char     fileassoc_custom_exts[512]; /* customize-row extensions,
+                                          * space-separated ".foo .bar" */
+    char     fileassoc_prev[1024];       /* previous default handlers,
+                                          * "mime=app.desktop" pairs
+                                          * (Windows Notepad++_backup
+                                          * parity — unregister restores) */
+
     /* ── Document List panel ────────────────────────────────── */
     gboolean doclist_show_ext;        /* default TRUE  */
     gboolean doclist_show_path;       /* default TRUE  */
@@ -216,6 +251,11 @@ typedef struct {
     /* ── Backup tab ─────────────────────────────────────────── */
     gboolean backup_enabled;          /* default TRUE */
     int      backup_interval_secs;    /* seconds between backup writes, default 60 */
+
+    /* ── Search Results panel (GAP-143; macOS SearchResultsWordWrap /
+     *    SearchResultsPurge NSUserDefaults) ─────────────────────── */
+    gboolean sr_word_wrap;            /* default FALSE */
+    gboolean sr_purge;                /* default FALSE */
 } NppPrefs;
 
 extern NppPrefs g_prefs;
@@ -247,6 +287,23 @@ const char *const *prefs_workspace_roots(int *out_n);
 /* Replace the persisted workspace-root list. Pointers are duplicated.
  * Pass NULL/0 to clear. */
 void prefs_workspace_roots_set(const char *const *paths, int n);
+
+/* GAP-141 — Find-window search history (macOS FindWindow kHistory*
+ * NSUserDefaults arrays: newest first, deduped, capped at 20).
+ * Persisted in config.xml as <GUIConfig name="FindHistory<Kind>" …/>. */
+typedef enum {
+    PREFS_HIST_FIND = 0,
+    PREFS_HIST_REPLACE,
+    PREFS_HIST_FILTER,
+    PREFS_HIST_DIR,
+    PREFS_HIST_N
+} PrefsHistKind;
+
+/* Returned array (char* items) is owned by prefs.c; never NULL. */
+GPtrArray *prefs_history(PrefsHistKind kind);
+
+/* Prepend `text` (dedupe, cap 20) and save. Empty/NULL is a no-op. */
+void prefs_history_add(PrefsHistKind kind, const char *text);
 
 /* Load from ~/<APP_CONFIG_DIR>/config.xml (call before building UI) */
 void prefs_load(void);

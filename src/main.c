@@ -47,6 +47,7 @@
 #include "findinfiles.h"
 #include "semantic_search.h"
 #include "macro.h"
+#include "macrobatch.h"
 #include "funclist.h"
 #include "docmap.h"
 #include "workspace.h"
